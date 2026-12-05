@@ -1,6 +1,6 @@
 // src/steer/steer_tables.cpp - COLD 期方向表的两种格式读取（GGUF / JSON 兜底）、校验与上卡。
 //
-// 契约：docs/独立推理服务_Strata双引擎_工程实现文档_v4.0.md §7.2 / §8 / §9。 纯 host 侧：不启动 kernel、
+// 契约：独立推理服务_Strata双引擎_工程实现文档_v4.0.md §7.2 / §8 / §9。 纯 host 侧：不启动 kernel、
 // 不碰模型权重；CUDA 只用于 `replicate_to_device()` / `upload_omega_tau()` 的整表复制。
 //
 // GGUF 侧复用 vendor 自带的只读 reader（`strata/artifact/gguf_reader.hpp`，header-only + mmap，无 ggml 依赖）：

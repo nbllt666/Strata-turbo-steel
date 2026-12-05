@@ -53,7 +53,7 @@ else()
 endif()
 
 # --- the CPU core: container reader, S_K codecs, manifest, PLE hash and table reader ---
-# `STEER` v1（docs/独立推理服务_Strata双引擎_工程实现文档_v4.0.md §7/§8/§9）：协议解析与方向表加载是纯 host 源，
+# `STEER` v1（独立推理服务_Strata双引擎_工程实现文档_v4.0.md §7/§8/§9）：协议解析与方向表加载是纯 host 源，
 # 与 q36 共用 engine/src/steer/ 的同一份实现；注入核（steer_apply.cu）在下面的 q4lite_gpu 里。两者都读 CX-S 仓库根的
 # include/cx_steer/*.hpp（单一 header 的数值契约），所以补一个 include 目录（跟随 vendor 搬走时只告警）。
 get_filename_component(_q4_cx_root "${engine_root}/../../.." ABSOLUTE)

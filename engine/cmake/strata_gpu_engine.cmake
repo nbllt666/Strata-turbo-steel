@@ -574,7 +574,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # not map (cublasSgemm, cublasGemmStridedBatchedEx) and its kernels assume 32-lane warps; main() guards every use with
   # STRATA_HAVE_QWEN35, so a gfx906 build links and runs the Qwen3.8 family, and `strata --families` says so
   if(NOT STRATA_HIP_GFX906)
-  # `STEER` v1（docs/独立推理服务_Strata双引擎_工程实现文档_v4.0.md §7 / §8 / §9）：协议解析 + 方向表加载
+  # `STEER` v1（独立推理服务_Strata双引擎_工程实现文档_v4.0.md §7 / §8 / §9）：协议解析 + 方向表加载
   # （两者纯 host，COLD 期一次）与路径 B 的残差注入 kernel。三者只被 qwen35 引擎使用，因此与它同一个 target。
   # steer_apply.cu 读 `include/cx_steer/scalar_step.hpp`（CX-S 仓库根的单一 header），所以下面补一个 CX-S 的
   # include 目录；它跟随 vendor 一起被搬走、没有该目录时只告警（此时入口不可用，构建到时报错）。

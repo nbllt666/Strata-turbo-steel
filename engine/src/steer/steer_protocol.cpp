@@ -1,6 +1,6 @@
 // src/steer/steer_protocol.cpp - `STEER` control line v1: the parser, the two response lines and the audit roll-up.
 //
-// Contract: docs/独立推理服务_Strata双引擎_工程实现文档_v4.0.md §7 (line), §9 (audit fields).  Pure host, no JSON
+// Contract: 独立推理服务_Strata双引擎_工程实现文档_v4.0.md §7 (line), §9 (audit fields).  Pure host, no JSON
 // library: the reader below is the smallest strict JSON subset the line needs (object / array / string / number /
 // bool / null).  Nothing here touches CUDA or the model, so the unit test compiles and runs without a GPU.
 #include "steer_protocol.h"

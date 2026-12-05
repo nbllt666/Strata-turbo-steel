@@ -1,6 +1,6 @@
 // src/steer/steer_apply_test.cu - the residual-injection kernel's GPU unit test + the golden fixture's generator.
 //
-// Contract: docs/独立推理服务_Strata双引擎_工程实现文档_v4.0.md §9.  Deterministic synthetic samples (T = 8, D = 64,
+// Contract: 独立推理服务_Strata双引擎_工程实现文档_v4.0.md §9.  Deterministic synthetic samples (T = 8, D = 64,
 // U = 3, both stream counts, ±INF clamp bounds, g = 1, τ = 0 and τ > 0), no RNG, no model weights:
 //
 //   1. a HOST reference replay of Step 2/3-9 that calls `cx_steer::compose_step()` (the single header) and sums in

@@ -1,6 +1,6 @@
 // src/steer/steer_protocol.h - the engine side of the `STEER` control line, protocol v1 (host only).
 //
-// Contract: docs/独立推理服务_Strata双引擎_工程实现文档_v4.0.md §7 (the `STEER` line), §8 (the engine's patch list),
+// Contract: 独立推理服务_Strata双引擎_工程实现文档_v4.0.md §7 (the `STEER` line), §8 (the engine's patch list),
 // §9 (numeric contract).  This header and steer_protocol.cpp are the ONLY place that reads a `STEER` line: the serve
 // loops (q4_serve.hpp / q36_engine.cu) hand the raw line over and get either a `SteerRequest` or a code + message back
 // (which the loop prints as `STEER_ERR` and then runs the request identically to an unsteered engine).

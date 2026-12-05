@@ -1,6 +1,6 @@
 // src/steer/steer_apply.cu - the residual-stream injection kernel for `STEER` (Step 1-9 of the numeric contract).
 //
-// Contract: docs/独立推理服务_Strata双引擎_工程实现文档_v4.0.md §9, cuda/steer_apply.cu (the CX-S reference
+// Contract: 独立推理服务_Strata双引擎_工程实现文档_v4.0.md §9, cuda/steer_apply.cu (the CX-S reference
 // implementation) and §7.2 / §8 for the COLD direction tables.  Two device entries, one numeric core:
 //
 //   * `steer_apply_layer_kernel`      路径 A（首版）：输入投影 `p_j` 由 host 以冻结的 `p_dev[T][U]` 传入，把本核与

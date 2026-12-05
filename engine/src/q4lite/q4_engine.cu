@@ -365,7 +365,7 @@ bool Q4Engine::last_streams(std::vector<float>& out, int rows, std::string& err)
 }
 
 // --------------------------------------------------------------------------------------------------- `STEER` v1
-// 契约：docs/独立推理服务_Strata双引擎_工程实现文档_v4.0.md §7（协议）/ §8（改造清单）/ §9（数值契约）与
+// 契约：独立推理服务_Strata双引擎_工程实现文档_v4.0.md §7（协议）/ §8（改造清单）/ §9（数值契约）与
 // engine_patch/STEER_PROTOCOL.md §10（集成调用点）/ §13（方向表）/ §14（路径 B）。本文件只做接线：协议解析在
 // steer_protocol.cpp、方向表在 steer_tables.cpp、Step 1-9 在 steer_apply.cu（compose_step 的唯一调用点），
 // 这里不出现任何数值公式。
