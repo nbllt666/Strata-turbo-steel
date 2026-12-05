@@ -53,6 +53,10 @@ else()
 endif()
 
 # --- the CPU core: container reader, S_K codecs, manifest, PLE hash and table reader ---
+# `STEER` v1（docs/独立推理服务_Strata双引擎_工程实现文档_v4.0.md §7/§8/§9）：协议解析与方向表加载是纯 host 源，
+# 与 q36 共用 engine/src/steer/ 的同一份实现；注入核（steer_apply.cu）在下面的 q4lite_gpu 里。两者都读 CX-S 仓库根的
+# include/cx_steer/*.hpp（单一 header 的数值契约），所以补一个 include 目录（跟随 vendor 搬走时只告警）。
+get_filename_component(_q4_cx_root "${engine_root}/../../.." ABSOLUTE)
 add_library(q4lite_core STATIC
   ${engine_root}/src/artifact/strata_reader.cpp
   ${engine_root}/src/artifact/gguf_reader.cpp
@@ -62,11 +66,17 @@ add_library(q4lite_core STATIC
   ${engine_root}/src/platform/memory.cpp
   ${engine_root}/src/kernels/ngram.cpp
   ${engine_root}/src/ngram/ple_reader.cpp
+  ${engine_root}/src/steer/steer_protocol.cpp
   q4_file.cpp
   q4_ple.cpp
   q4_moe_cpu.cpp
   q4_tier.cpp)
 target_include_directories(q4lite_core PUBLIC ${engine_root}/include ${_zstd_inc})
+if(EXISTS "${_q4_cx_root}/include/cx_steer/scalar_step.hpp")
+  target_include_directories(q4lite_core PUBLIC "${_q4_cx_root}/include")
+else()
+  message(WARNING "strata-q4-lite: ${_q4_cx_root}/include/cx_steer/scalar_step.hpp not found - the STEER entry will not compile")
+endif()
 target_link_libraries(q4lite_core PUBLIC ${_zstd_link} Threads::Threads)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
   set_source_files_properties(${engine_root}/src/quant/sk_codecs.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
@@ -104,6 +114,9 @@ add_library(q4lite_gpu STATIC
   ${engine_root}/src/kernels/cuda/mla_latent_attn.cu
   # Qwen4
   q4_model.cu q4_glue.cu q4_gemv.cu q4_hc.cu q4_router.cu q4_moe.cu q4_loop.cu q4_engine.cu q4_mtp.cu q4_spec.cu q4_tier.cu
+  # `STEER` v1 的残差注入核（Step 1-9；`compose_step()` 的唯一调用点，禁 fast-math / 禁 FMA 收缩）与方向表加载器
+  # （后者是 host 源，但读 CUDA runtime 的 cudaMalloc / cudaMemcpy，所以跟 nvcc 目标一起编）
+  ${engine_root}/src/steer/steer_apply.cu ${engine_root}/src/steer/steer_tables.cpp
   # Q4-ELASTIC: the experts and the KV pools in virtual memory (core/vmm.hpp)
   q4_elastic.cu q4_kv_elastic.cu ${engine_root}/src/core/vmm.cpp)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/q4_mixers_fn.cu")

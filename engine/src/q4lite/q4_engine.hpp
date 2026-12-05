@@ -18,6 +18,7 @@
 #include <vector>
 
 namespace strata::kernels { class PleTable; }
+namespace strata::steer { struct SteerRequest; }   // src/steer/steer_protocol.h（`STEER` 行的解析产物）
 
 namespace strata::q4lite {
 
@@ -68,11 +69,37 @@ public:
     int vocab() const { return m_ ? m_->cfg.V : 0; }
     // Runs ids[0..N) at positions pos .. pos+N-1.  Logits of the LAST n_logits of them go to `logits` [n_logits][V].
     // argmax_out (optional, n_logits ints): the greedy token of each returned logits row, computed on the device (logits may then be null: no logits D2H)
-    bool forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out = nullptr);
+    // steer_phase: generation 相位（serve 的 decode 调用点传 true）。只有它为 true 且已绑定单元时才在每层残差写回后注入
+    // （§9 Step 1-9）；prefill 与 verify 窗口的调用点保持缺省 false，注入核一次都不启动。steer 激活时 decode 图被绕过
+    // （注入是 host 侧的 launcher，含 D2H/H2D，不能进 CUDA 图）。
+    bool forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out = nullptr,
+                 bool steer_phase = false);
     // the residual streams [N][hc*D] after the last layer for the last forward() (for the R39 comparison)
     bool last_streams(std::vector<float>& out, int rows, std::string& err);
     // the ids of the NEXT forward() call (a prefill chunk): the engine gathers their PLE rows on the host while the GPU runs the current chunk.  Optional; one use (cleared by forward and reset).
     void hint_next(const int* ids, int n);
+
+    // ---- `STEER` v1：残差流注入（协议见 src/steer/steer_protocol.h；契约见 docs/…v4.0.md §7/§8/§9）----
+    // 残差流 `Impl::h` 的布局是 [T][hc*D]：每 token 有 hc = 4 条 D = 2048 的残差流（hyper-connection 的分支），
+    // 即 `R + t*(hc*D) + s*D`——与 path-B launcher 的 `[tokens][n_streams][hidden]` 逐元素相同，所以注入不需要改数值路径：
+    // generation 相位每层把 T 行 D2H 到固定暂存、调 `steer_apply_layer_launch_pathb()`、再 H2D 写回 `h`。
+    // 之后的 hc 读取（hc_read_fused / hc_norm）每次都从 `h` 现算，没有跨层缓存，因此注入当层即生效。
+    struct SteerInfo {
+        bool tables_ok = false;    // COLD 期方向表 load + replicate + ω̃/τ 上传全部成功
+        bool enabled = false;      // 最近一条 `STEER` 的 enabled（唯一权威开关；false 显式清除 sticky）
+        int n_units = 0;           // 本请求的单元总数（按 layer 分组后）
+        int loaded_dirs = 0;       // 本请求用到的 dir_slot 去重数
+        int n_streams = 0;         // 引擎几何：hc（q4_lite = 4）
+        int hidden = 0;            // 引擎几何：D（q4_lite = 2048）
+        unsigned long long request_id = 0;
+        long long injected_layers = 0, audit_rows = 0, failures = 0;
+    };
+    void steer_load(const std::string& path);   // COLD 期一次；失败打印 `ERR steer_tables: ...` 并让注入恒等
+    bool steer_bind(const strata::steer::SteerRequest& req, int& code, std::string& err);   // 一条 `STEER` 行绑定
+    void steer_begin();                         // 每请求开始：审计账本从 0 行起
+    bool steer_active() const;                  // 注入点的唯一判据（false → 一条 kernel / 一次拷贝都不发）
+    SteerInfo steer_info() const;
+    std::string steer_audit_json();              // `INFO steer_audit {...}` 的正文（未启用时返回空串）
 
     // ---- speculative decoding (MTP): a verify window.  forward_spec runs ids[0..N) (N >= 2, <= 16; the last committed token's successor + the drafts) as ONE window at the
     // next positions with the mixers' checkpoint armed, and returns the greedy token of EVERY row in argmax_out[0..N).  The state is then provisional: spec_commit(n_keep) keeps
@@ -109,6 +136,8 @@ private:
     std::unique_ptr<Impl> p_;
     GpuModel* m_ = nullptr;
     int pos_ = 0;
+    // 一层注入（steer_apply.cu 里 path-B launcher 的 host 包装）；true = 本层真的注入了（审计行按 token 行推进）
+    bool steer_inject_layer(int layer, int T, cudaStream_t st);
     std::map<std::string, std::vector<float>> cap_;
     std::map<std::string, double> prof_ms_;
     int prof_calls_ = 0;

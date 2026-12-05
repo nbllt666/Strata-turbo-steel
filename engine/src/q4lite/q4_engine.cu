@@ -10,6 +10,8 @@
 #include "q4_spec.hpp"
 #include "ling32_kernels.hpp"
 #include "strata/kernels/ngram.hpp"
+// `STEER` v1：协议解析 + 方向表（`engine/src/steer/`，两个 host 源编进 q4lite_core）与 path-B 注入核（q4lite_gpu）。
+#include "../steer/steer_tables.h"
 
 #include <algorithm>
 #include <chrono>
@@ -72,6 +74,30 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
 }
 }  // namespace
 
+// `STEER` v1 的引擎侧运行状态（文档 §7 协议 / §8 固定 GPU 表 / §9 数值契约；`engine_patch/STEER_PROTOCOL.md` §10 / §14）。
+// COLD 期一次：方向表（host 全表 + 一份 device 副本）、缺省 ω̃ / τ、固定审计账本、path-B 的 host 残差暂存。
+// 每请求：一套 flat unit（≤ 64，按 layer 分组）+ 可选的三表行 + 审计行容量。
+struct SteerRun {
+    static constexpr int kAuditRows = 8192;   // 审计账本的 token 容量（COLD 期固定 cudaMallocHost，§9 每 unit 每 token 8B）
+    strata::steer::SteerTables tables;        // dirs[slot][layer][hidden] + axis[layer][hidden]
+    bool tables_ok = false;                   // load + replicate_to_device + upload_omega_tau 都成功
+    std::string tables_err;                   // COLD 期失败原因（启动时 `ERR steer_tables: ...`）
+    bool enabled = false;                     // `STEER` 行的 enabled：唯一权威开关（sticky，false 显式清除）
+    unsigned long long request_id = 0;
+    int n_units = 0, loaded_dirs = 0;
+    strata::steer::SteerUnit units[strata::steer::kMaxUnits];   // 按 layer 升序分组（层内保持请求顺序）
+    int unit_base[strata::steer::kLayerMax + 1] = {};           // 该 layer 的 unit 在 units[] 里的起点
+    int unit_count[strata::steer::kLayerMax + 1] = {};          // 该 layer 的 unit 数（0 = 该层不注入）
+    float epsilon[strata::steer::kGroupCount] = {0.0f, 0.0f};
+    int hidden = 0, n_streams = 1;            // 引擎几何（q4_lite：2048 / hc = 4）
+    std::vector<float> omega, tau;            // [num_layers][n_streams] / [num_layers]；请求给了就覆盖 COLD 固定表
+    strata::steer::SteerAuditSlot* audit_host = nullptr;   // pinned 账本 [kAuditRows][kMaxUnits]（path-B launcher 直接写 host）
+    long long audit_rows = 0;                 // 本请求已写的 token 行
+    int audit_tokens = 0;                     // 本请求容量 = min(audit.max_tokens, kAuditRows)
+    float* res_host = nullptr;                // path-B launcher 的 host 残差暂存 [max_tokens][hc*D]
+    long long injected_layers = 0, failures = 0;
+};
+
 struct Q4Engine::Impl {
     cudaStream_t s = nullptr, s2 = nullptr;   // s2: the shared expert runs beside the router and the routed experts
     cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
@@ -126,6 +152,7 @@ struct Q4Engine::Impl {
     std::vector<uint32_t> pre_rows;
     int32_t pre_ctx[2] = {0, 0};
     bool pre_valid = false;
+    std::unique_ptr<SteerRun> steer;   // `STEER` v1：COLD 期 steer_load() 才分配（未给 --steer-vectors 时为 null → 恒等）
     int V = 0;
 };
 
@@ -250,6 +277,12 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
 void Q4Engine::destroy() {
     if (!p_) return;
     Impl& I = *p_;
+    if (I.steer) {   // `STEER` v1：pinned 暂存 / 审计账本 / 方向表副本
+        if (I.steer->res_host) { cudaFreeHost(I.steer->res_host); I.steer->res_host = nullptr; }
+        if (I.steer->audit_host) { cudaFreeHost(I.steer->audit_host); I.steer->audit_host = nullptr; }
+        I.steer->tables.free();
+        I.steer.reset();
+    }
     for (cudaGraphExec_t g : I.gexec) if (g) cudaGraphExecDestroy(g);
     I.gexec.clear();
     for (int n = 0; n < 17; ++n) {
@@ -331,9 +364,283 @@ bool Q4Engine::last_streams(std::vector<float>& out, int rows, std::string& err)
     return cu_ok(cudaMemcpy(out.data(), p_->h, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "streams D2H", err);
 }
 
-bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out) {
+// --------------------------------------------------------------------------------------------------- `STEER` v1
+// 契约：docs/独立推理服务_Strata双引擎_工程实现文档_v4.0.md §7（协议）/ §8（改造清单）/ §9（数值契约）与
+// engine_patch/STEER_PROTOCOL.md §10（集成调用点）/ §13（方向表）/ §14（路径 B）。本文件只做接线：协议解析在
+// steer_protocol.cpp、方向表在 steer_tables.cpp、Step 1-9 在 steer_apply.cu（compose_step 的唯一调用点），
+// 这里不出现任何数值公式。
+
+bool Q4Engine::steer_active() const {
+    return p_ && p_->steer && p_->steer->enabled && p_->steer->tables_ok && p_->steer->n_units > 0;
+}
+
+Q4Engine::SteerInfo Q4Engine::steer_info() const {
+    SteerInfo out;
+    if (!p_ || !p_->steer) return out;
+    const SteerRun& s = *p_->steer;
+    out.tables_ok = s.tables_ok;
+    out.enabled = s.enabled;
+    out.n_units = s.n_units;
+    out.loaded_dirs = s.loaded_dirs;
+    out.n_streams = s.n_streams;
+    out.hidden = s.hidden;
+    out.request_id = s.request_id;
+    out.injected_layers = s.injected_layers;
+    out.audit_rows = s.audit_rows;
+    out.failures = s.failures;
+    return out;
+}
+
+/// COLD 期一次：读方向表 → 上卡 → 缺省 ω̃ / τ → 固定审计账本与 host 残差暂存。几何全部取自模型（`Q4Cfg`：D = 2048、
+/// n_layers = 40、hc = 4），不写死。失败只打印 `ERR steer_tables: ...` 并让注入恒等（服务照常 READY）。
+void Q4Engine::steer_load(const std::string& path) {
+    if (!m_) return;
+    p_->steer.reset(new SteerRun());
+    SteerRun& s = *p_->steer;
+    const Q4Cfg& c = m_->cfg;
+    const int N = c.D;                 // hidden：方向行的宽度
+    const int n_layers = c.n_layers;   // 全局层数（layer 0 无方向）
+    s.hidden = N;
+    s.n_streams = c.hc;                // q4_lite 的四条 hyper-connection 残差流
+    auto fail = [&](const std::string& why) {
+        s.tables_err = why;
+        std::fprintf(stderr, "ERR steer_tables: %s\n", why.c_str());
+        if (s.res_host) { cudaFreeHost(s.res_host); s.res_host = nullptr; }
+        if (s.audit_host) { cudaFreeHost(s.audit_host); s.audit_host = nullptr; }
+        s.tables.free();
+        s.tables_ok = false;
+    };
+    std::string err;
+    int rc = s.tables.load(path, N, n_layers, strata::steer::kMaxDirs, err);
+    if (rc != strata::steer::kSteerTableOk) { fail(err); return; }
+    rc = s.tables.replicate_to_device(1, err);   // 单卡引擎：一份完整副本（§13.4）
+    if (rc != strata::steer::kSteerTableOk) { fail(err); return; }
+    // 缺省的 ω̃ / τ（§8 的 COLD 固定表）：没有标定产物时 ω̃ 每流均分（Σ ≡ 1）、τ = 0，都是契约允许的取值。
+    s.omega.assign(static_cast<size_t>(n_layers) * static_cast<size_t>(s.n_streams), 1.0f / static_cast<float>(s.n_streams));
+    s.tau.assign(static_cast<size_t>(n_layers), 0.0f);
+    rc = s.tables.upload_omega_tau(s.omega.data(), s.n_streams, s.tau.data(), err);
+    if (rc != strata::steer::kSteerTableOk) { fail(err); return; }
+    const size_t audit_bytes =
+        static_cast<size_t>(SteerRun::kAuditRows) * static_cast<size_t>(strata::steer::kMaxUnits) * sizeof(strata::steer::SteerAuditSlot);
+    if (cudaMallocHost(reinterpret_cast<void**>(&s.audit_host), audit_bytes) != cudaSuccess) {
+        fail(std::string("audit buffer: ") + cudaGetErrorString(cudaGetLastError()));
+        return;
+    }
+    std::memset(s.audit_host, 0, audit_bytes);
+    const size_t res_bytes = static_cast<size_t>(opt.max_tokens) * c.hcD() * sizeof(float);
+    if (cudaMallocHost(reinterpret_cast<void**>(&s.res_host), res_bytes) != cudaSuccess) {
+        fail(std::string("host residual staging: ") + cudaGetErrorString(cudaGetLastError()));
+        return;
+    }
+    s.tables_ok = true;
+    std::fprintf(stderr,
+                 "strata-q4-lite: steer tables %s (%s): %d dirs x %d layers x %d hidden, %d streams; audit %d x %d slots\n",
+                 path.c_str(), s.tables.format.c_str(), s.tables.max_dirs, n_layers, N, s.n_streams,
+                 SteerRun::kAuditRows, strata::steer::kMaxUnits);
+}
+
+/// `STEER` 行绑定（单槽位）：把 units 按 layer 分组进固定槽位；失败返回 false 并给出 `STEER_ERR` 的 code。
+/// `enabled=false` 只写开关并显式清空当前单元（§7.3）。
+bool Q4Engine::steer_bind(const strata::steer::SteerRequest& req, int& code, std::string& err) {
+    code = strata::steer::kSteerOk;
+    err.clear();
+    if (!p_->steer || !p_->steer->tables_ok) {
+        code = strata::steer::kSteerErrUnits;
+        err = "steer_tables: no direction table loaded (start the engine with --steer-vectors PATH)";
+        return false;
+    }
+    SteerRun& s = *p_->steer;
+    const Q4Cfg& c = m_->cfg;
+    s.enabled = false;   // 任何一条被拒的 `STEER` 都回到恒等（§7.3）；成功路径在最后重新置位
+    if (req.hidden != c.D) {
+        code = strata::steer::kSteerErrHidden;
+        err = "hidden: " + std::to_string(req.hidden) + " != the engine's hidden " + std::to_string(c.D);
+        return false;
+    }
+    if (req.n_streams != c.hc) {
+        code = strata::steer::kSteerErrStreams;
+        err = "n_streams: " + std::to_string(req.n_streams) + " != " + std::to_string(c.hc) +
+              " (q4_lite has hc residual streams)";
+        return false;
+    }
+    s.request_id = req.request_id;
+    s.epsilon[0] = req.epsilon[0];
+    s.epsilon[1] = req.epsilon[1];
+    std::memset(s.unit_base, 0, sizeof s.unit_base);
+    std::memset(s.unit_count, 0, sizeof s.unit_count);
+    s.n_units = 0;
+    s.loaded_dirs = 0;
+    s.audit_rows = 0;
+    s.injected_layers = 0;
+    s.failures = 0;
+    if (!req.enabled) {
+        s.audit_tokens = 0;   // 显式清空 sticky：本轮与之后都按恒等跑，直到下一条 enabled=true
+        return true;
+    }
+    const int max_layer = std::min(c.n_layers, strata::steer::kLayerMax + 1);
+    std::vector<int> per_layer(static_cast<size_t>(max_layer), 0);
+    std::vector<bool> slot_seen(static_cast<size_t>(s.tables.max_dirs), false);
+    int used_slots = 0;
+    for (size_t j = 0; j < req.units.size(); ++j) {
+        const strata::steer::SteerUnit& u = req.units[j];
+        if (u.layer < strata::steer::kLayerMin || u.layer >= max_layer) {
+            code = strata::steer::kSteerErrLayer;
+            err = "units[" + std::to_string(j) + "].layer: " + std::to_string(u.layer) + " outside [" +
+                  std::to_string(strata::steer::kLayerMin) + "," + std::to_string(max_layer) + ")";
+            return false;
+        }
+        if (u.dir_slot < 0 || u.dir_slot >= s.tables.max_dirs ||
+            static_cast<size_t>(u.dir_slot) >= s.tables.has_slot.size() || s.tables.has_slot[static_cast<size_t>(u.dir_slot)] == 0) {
+            code = strata::steer::kSteerErrDirSlot;
+            err = "units[" + std::to_string(j) + "].dir_slot: slot " + std::to_string(u.dir_slot) +
+                  " is empty in the loaded direction table";
+            return false;
+        }
+        if (!slot_seen[static_cast<size_t>(u.dir_slot)]) {
+            slot_seen[static_cast<size_t>(u.dir_slot)] = true;
+            ++used_slots;
+        }
+        ++per_layer[static_cast<size_t>(u.layer)];
+    }
+    int at = 0;
+    for (int l = strata::steer::kLayerMin; l < max_layer; ++l) {
+        s.unit_base[l] = at;
+        s.unit_count[l] = per_layer[static_cast<size_t>(l)];
+        at += per_layer[static_cast<size_t>(l)];
+    }
+    for (int l = strata::steer::kLayerMin; l < max_layer; ++l) {
+        int dst = s.unit_base[l];
+        for (const strata::steer::SteerUnit& u : req.units)
+            if (u.layer == l) s.units[dst++] = u;
+    }
+    s.n_units = at;
+    s.loaded_dirs = used_slots;
+    // 缺省 → COLD 固定表；请求给了就按行覆盖（行宽 = n_streams，行数 ≤ num_layers）
+    std::fill(s.omega.begin(), s.omega.end(), 1.0f / static_cast<float>(s.n_streams));
+    std::fill(s.tau.begin(), s.tau.end(), 0.0f);
+    if (req.has_omega && req.omega_rows() > 0) {
+        const int rows = std::min(req.omega_rows(), c.n_layers);
+        for (int l = 0; l < rows; ++l)
+            for (int st = 0; st < s.n_streams; ++st)
+                s.omega[static_cast<size_t>(l) * static_cast<size_t>(s.n_streams) + static_cast<size_t>(st)] =
+                    req.omega_tilde_layer[static_cast<size_t>(l) * static_cast<size_t>(s.n_streams) + static_cast<size_t>(st)];
+    }
+    if (req.has_tau) {
+        const int rows = std::min(static_cast<int>(req.tau_layer.size()), c.n_layers);
+        for (int l = 0; l < rows; ++l) s.tau[static_cast<size_t>(l)] = req.tau_layer[static_cast<size_t>(l)];
+    }
+    s.audit_tokens = req.audit.enabled ? std::min(req.audit.max_tokens, SteerRun::kAuditRows) : 0;
+    if (s.audit_tokens > 0 && s.audit_host != nullptr) {
+        std::memset(s.audit_host, 0,
+                    static_cast<size_t>(s.audit_tokens) * static_cast<size_t>(strata::steer::kMaxUnits) *
+                        sizeof(strata::steer::SteerAuditSlot));
+    }
+    s.enabled = true;
+    return true;
+}
+
+/// 一个请求开始：审计账本从 0 行起（绑定的 request_id / 单元保持不变）。
+void Q4Engine::steer_begin() {
+    if (!p_->steer) return;
+    SteerRun& s = *p_->steer;
+    s.audit_rows = 0;
+    s.injected_layers = 0;
+    s.failures = 0;
+    if (s.audit_tokens > 0 && s.audit_host != nullptr) {
+        std::memset(s.audit_host, 0,
+                    static_cast<size_t>(s.audit_tokens) * static_cast<size_t>(strata::steer::kMaxUnits) *
+                        sizeof(strata::steer::SteerAuditSlot));
+    }
+}
+
+/// 一层注入（generation 相位）：本层残差写回 `h` 之后、下一层的 hc 读取之前调用。
+/// 残差布局 `h[t][c*D + d]` 与 path-B launcher 的 `[tokens][n_streams][hidden]` 逐元素相同，因此只需一次 D2H 暂存、
+/// 一次 launcher、一次 H2D 写回；注入后的 `h` 直接被下一层的 hc_read 读到（本引擎不缓存 cross-layer 的 normed 残差）。
+bool Q4Engine::steer_inject_layer(int layer, int T, cudaStream_t st) {
+    if (!p_->steer) return false;
+    SteerRun& s = *p_->steer;
+    if (!s.enabled || !s.tables_ok) return false;                                 // 恒等闸 1：未启用
+    if (layer < strata::steer::kLayerMin || layer > strata::steer::kLayerMax) return false;
+    const int n = s.unit_count[layer];
+    if (n <= 0) return false;                                                     // 恒等闸 2：本层无单元
     Impl& I = *p_;
     const Q4Cfg& c = m_->cfg;
+    const int N = c.D, S = c.hc;
+    if (s.hidden != N || s.n_streams != S || T <= 0 || T > opt.max_tokens || s.res_host == nullptr) {
+        ++s.failures;
+        return false;
+    }
+    const size_t nb = static_cast<size_t>(T) * c.hcD() * sizeof(float);
+    if (cudaMemcpyAsync(s.res_host, I.h, nb, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+        ++s.failures;
+        return false;
+    }
+    // 审计列偏移 = 该 layer 的 unit 在请求级 flat 数组里的起点；行 = 本次 forward 的 token 行（容量不足则本层不采集）
+    const long long row = s.audit_rows;
+    strata::steer::SteerAuditSlot* audit = nullptr;
+    long long audit_cap = 0;
+    if (s.audit_tokens > 0 && s.audit_host != nullptr && row + T <= s.audit_tokens) {
+        audit = s.audit_host + static_cast<size_t>(row) * static_cast<size_t>(strata::steer::kMaxUnits) +
+                static_cast<size_t>(s.unit_base[layer]);
+        audit_cap = s.audit_tokens - row;
+    }
+    const float eps[strata::steer::kGroupCount] = {s.epsilon[0], s.epsilon[1]};
+    std::string err;
+    const int rc = strata::steer::steer_apply_layer_launch_pathb(
+        s.res_host, T, S, N, s.units + s.unit_base[layer], n,
+        s.tables.dirs.data() + static_cast<size_t>(layer) * static_cast<size_t>(N),   // 逐层切片（§13.3）
+        s.tables.device_dir_stride(), s.tables.assistant_axis(layer),
+        s.omega.data() + static_cast<size_t>(layer) * static_cast<size_t>(S), s.tau[static_cast<size_t>(layer)], eps,
+        audit, audit_cap, nullptr, err, nullptr);
+    if (rc != 0) {
+        ++s.failures;
+        if (s.failures <= 4) std::fprintf(stderr, "ERR steer_apply: layer %d: %s\n", layer, err.c_str());
+        return false;
+    }
+    if (cudaMemcpyAsync(I.h, s.res_host, nb, cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        ++s.failures;
+        return false;
+    }
+    ++s.injected_layers;
+    return true;
+}
+
+/// `INFO steer_audit {...}` 的正文（DONE 之前一行）：§6 的五个计数 + `p_pre` 样本数 + 两条恒等式。
+/// 未启用时返回空串——恒等轮的 stdout 与未改造引擎逐 byte 相同。
+std::string Q4Engine::steer_audit_json() {
+    if (!p_ || !p_->steer || !p_->steer->enabled) return std::string();
+    SteerRun& s = *p_->steer;
+    strata::steer::SteerAuditSummary sum;
+    bool have = false;
+    if (s.audit_tokens > 0 && s.audit_host != nullptr) {
+        sum = strata::steer::aggregate_audit(s.units, s.n_units, s.audit_host, s.audit_rows, strata::steer::kMaxUnits,
+                                             s.audit_tokens);
+        have = true;
+    }
+    std::string msg = have ? sum.message : std::string("audit disabled");
+    for (char& ch : msg)
+        if (ch == '"' || ch == '\\' || static_cast<unsigned char>(ch) < 0x20) ch = ' ';
+    char buf[1024];
+    std::snprintf(buf, sizeof buf,
+                  "{\"request_id\":%llu,\"enabled\":true,\"units\":%d,\"loaded_dirs\":%d,\"injected_layers\":%lld,"
+                  "\"tokens\":%lld,\"samples\":%lld,\"clamp_hit_neg\":%lld,\"clamp_hit_pos\":%lld,"
+                  "\"clamp_hit_both\":%lld,\"clamp_hit_sat\":%lld,\"clamp_hit_pos_upper\":%lld,"
+                  "\"audit_truncated\":%s,\"audit_overflow_tokens\":%lld,\"identity_ok\":%s,\"message\":\"%s\","
+                  "\"inject_failures\":%lld}",
+                  static_cast<unsigned long long>(s.request_id), s.n_units, s.loaded_dirs, s.injected_layers,
+                  s.audit_rows, sum.samples, sum.clamp_hit_neg, sum.clamp_hit_pos, sum.clamp_hit_both,
+                  sum.clamp_hit_sat, sum.clamp_hit_pos_upper, sum.audit_truncated ? "true" : "false",
+                  sum.audit_overflow_tokens, sum.identity_ok ? "true" : "false", msg.c_str(), s.failures);
+    return std::string(buf);
+}
+
+bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out,
+                       bool steer_phase) {
+    Impl& I = *p_;
+    const Q4Cfg& c = m_->cfg;
+    // `STEER` v1：只有 generation 相位的调用点（serve 的 decode）才传 steer_phase=true；prefill / verify 窗口不注入。
+    const bool steer_now = steer_phase && steer_active();
     if (N < 1 || N > opt.max_tokens) { err = "forward: N must be 1.." + std::to_string(opt.max_tokens); return false; }
     if (pos_ + N > opt.max_ctx) { err = "forward: context full (" + std::to_string(opt.max_ctx) + ")"; return false; }
     if (opt.kv_elastic && !I.mix->ensure_ctx(pos_ + N, err)) return false;   // Q4-ELASTIC: map the KV chunks this call needs (the expert tier gives them up)
@@ -532,7 +839,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         I.win_mode = false;
         return ok;
     }
-    const bool graphs = I.graphs && N == 1 && n_logits <= 1 && !opt.capture && !opt.profile && !m_->stager;   // the SSD tier syncs the stream at every MoE layer
+    const bool graphs = I.graphs && N == 1 && n_logits <= 1 && !opt.capture && !opt.profile && !m_->stager &&
+                        !steer_now;   // 注入是 host 侧 launcher（含 D2H/H2D 与同步），不能进 CUDA 图：steer 激活时走 eager 路径
     if (graphs) {
         // ---- decode with CUDA graphs: the GDN / MoE / hyper-connection work between two eager points (the PLE gather, an attention mixer) is one captured graph
         if (I.gdn_pos_dirty || !I.graph_ready) { I.mix->sync_gdn_pos(pos_); I.gdn_pos_dirty = false; }
@@ -635,6 +943,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     sec("embed");
     const bool loop_run = I.loop != nullptr && !I.loop_bypass;
     int loop_pass = 0;   // the core pass the layer body runs for (0 = stock; the owner's Loop adds LoRAs on the passes >= 1 and on the coda)
+    int steer_layers = 0;   // `STEER` v1：本次 forward 真的注入了的层数（0 = 一条 kernel 都没发）
     auto run_layer = [&](int il) -> bool {
         const Layer& Ly = m_->layers[il];
         if (opt.capture) capture(il, "h_in", I.h, HD);
@@ -671,6 +980,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             cap_["L" + std::to_string(il) + ".route_w"] = std::move(rwv);
         }
         f_inject(s);
+        // `STEER` v1（§9 Step 1-9）：本层残差写回 `h` 之后、下一层的 hc 读取之前注入。layer 0 没有方向，不注入；
+        // 只在 generation 相位（steer_phase=true）且已绑定单元时启动，否则这条分支不进入、一条 kernel 都不发。
+        // 注入后 `h` 立即被下一层的 hc_read 读到（本引擎不缓存 cross-layer 的 normed 残差），所以不需要重算任何下游缓冲。
+        if (steer_now && !loop_run && il >= strata::steer::kLayerMin && steer_inject_layer(il, N, s)) ++steer_layers;
         capture(il, "h_out", I.h, HD);
         return true;
     };
@@ -702,6 +1015,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         for (int il = LA.core_end(); il < c.n_layers; ++il)
             if (!run_layer(il)) return false;
     }
+    if (steer_layers > 0) p_->steer->audit_rows += N;   // 审计账本按 token 行推进（同一次 forward 的每层共用这些行）
     f_final(s);
     if (I.ple && I.has_ple && !I.hint.empty() && !opt.profile) {
         // the whole chunk is queued: gather the PLE rows of the next chunk (host hash + table reads) while the GPU works

@@ -12,6 +12,10 @@
 //                          STAT prefetch_hit=0 h2d_mb_per_tok=<x> ssd_mb_per_tok=0 decode_tps=<x> prefill_tps=<x>
 //                          DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel|nonfinite> 0 0 <reused> 0 0
 //   stdin, any time:       STOP (end the running request at the next token / chunk boundary: DONE ... cancel)     QUIT (or EOF: free the GPU and exit)
+//   stdin, before a GEN:   STEER {...}   (protocol v1: binds the residual-stream injection of the NEXT requests; answered with
+//                          STEER_OK {...} / STEER_ERR {...}, and an error never breaks the session: that turn runs identically.
+//                          Needs --steer-vectors PATH at start; `enabled:false` clears the binding.  See engine_patch/STEER_PROTOCOL.md)
+//   stdout, before DONE:   INFO steer_audit {...}   (only when a `STEER` binding is enabled; DONE's own fields never change)
 //   errors:                ERR <text>   (a bad request line: the engine stays up; a failed forward: ERR forward: ... and exit 1)
 //
 // Only protocol lines go to stdout; everything else (the loader's reports, notes about ignored flags) goes to stderr.
@@ -22,6 +26,10 @@
 
 #include "q4_engine.hpp"
 #include "q4_mtp.hpp"
+
+// `STEER` v1（engine_patch/STEER_PROTOCOL.md §10 #1-#5）：协议解析 / `STEER_OK` / `STEER_ERR` / 审计汇总都在
+// engine/src/steer/steer_protocol.*（纯 host，与 q36 共用同一份），本文件只做“一行分支 + 一次调用”。
+#include "../steer/steer_protocol.h"
 
 #include <algorithm>
 #include <atomic>
@@ -196,6 +204,30 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
     return true;
 }
 
+// `STEER {...}`（§7.1）：解析 → 绑定（单槽位）→ 回写 `STEER_OK` / `STEER_ERR`。错误不打断会话：该轮按恒等继续
+// （§7.3），`GEN` / `DONE` 的结构与字段次序一律不变。
+inline void steer_command(Q4Engine& E, const std::string& line) {
+    const strata::steer::ParseResult pr = strata::steer::parse_steer_line(line);
+    if (!pr.ok) {
+        proto("%s", strata::steer::serialize_steer_err(pr.code, pr.message).c_str());
+        return;
+    }
+    int code = 0;
+    std::string err;
+    if (!E.steer_bind(pr.request, code, err)) {
+        proto("%s", strata::steer::serialize_steer_err(code, err).c_str());
+        return;
+    }
+    const Q4Engine::SteerInfo info = E.steer_info();
+    proto("%s", strata::steer::serialize_steer_ok(pr.request.request_id, info.n_units, info.loaded_dirs).c_str());
+}
+
+// `INFO steer_audit {...}`（`DONE` 之前一行；未启用时什么都不打印，恒等轮的 stdout 与未改造引擎逐 byte 相同）。
+inline void steer_audit(Q4Engine& E) {
+    const std::string body = E.steer_audit_json();
+    if (!body.empty()) proto("INFO steer_audit %s", body.c_str());
+}
+
 inline bool finite_row(const float* lg, int V) {
     for (int i = 0; i < V; i += 97)
         if (!std::isfinite(lg[i])) return false;
@@ -282,6 +314,10 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     while (in.next(line)) {
         if (line == "QUIT") break;
         if (line.empty()) continue;
+        if (line.rfind("STEER ", 0) == 0) {   // §10 #3：独立控制行，必须排在 GEN 派发之前（不进 GEN 的 key=value 白名单）
+            steer_command(E, line);
+            continue;
+        }
         GenReq q;
         std::string perr;
         if (!parse_gen(line, q, perr)) {
@@ -323,6 +359,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         if (spec) spec->resume_at(start);   // keeps the drafter only when it covers exactly the resident positions
         tok.assign(q.ids.begin(), q.ids.end());
         if (start > 0) proto("RESUME %d", start);
+        // §10 #9：请求开始 → 审计账本从 0 行起（绑定不变）。prefill 相位不注入，注入只在下面的 decode 相位。
+        if (E.steer_active()) E.steer_begin();
 
         // ---- prefill, in chunks
         const double t0 = now_s();
@@ -354,6 +392,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         const double prompt_ms = (now_s() - t0) * 1000.0;
         if (cancelled) {
             proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=0 prefill_tps=%.1f", (fed - start) / std::max(1e-9, prompt_ms / 1000.0));
+            steer_audit(E);   // §10 #5：取消路径也要回传审计汇总（`INFO` 行在 `DONE` 之前）
             proto("DONE 0 %d %.1f 0.0 cancel 0 0 %d 0 0", T0, prompt_ms, start);
             continue;
         }
@@ -393,14 +432,15 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 fed = E.pos();
                 if (end != SpecDecoder::DecodeEnd::NeedPlain) break;
                 // no room for another window: feed the pending token and finish one token at a time
-                if (!E.forward(&tok.back(), 1, 1, &lg, err)) {
+                // （generation 相位：steer 激活时逐层注入；MTP 的 verify 窗口本身不注入，见 SpecDecoder）
+                if (!E.forward(&tok.back(), 1, 1, &lg, err, nullptr, true)) {
                     proto("ERR forward: %s", err.c_str());
                     return 1;
                 }
                 fed = E.pos();
                 continue;
             }
-            if (!E.forward(&next, 1, 1, &lg, err)) {
+            if (!E.forward(&next, 1, 1, &lg, err, nullptr, true)) {   // generation 相位 → steer_phase = true
                 proto("ERR forward: %s", err.c_str());
                 return 1;
             }
@@ -410,6 +450,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         if (std::string(finish) == "nonfinite") { tok.clear(); fed = 0; E.reset(); if (spec) spec->reset(); }   // drop the cached state: the next request reads its prompt from the start
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);
+        steer_audit(E);   // §10 #5：`INFO steer_audit {...}` 在 `DONE` 之前，`DONE` 自身字段次序不变
         proto("DONE %d %d %.1f %.1f %s 0 0 %d 0 0", made, T0, prompt_ms, decode_ms, finish, start);
         (void)t_req;
     }

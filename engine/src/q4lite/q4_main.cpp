@@ -65,6 +65,7 @@ struct Opts {
     // --serve (q4_serve.hpp) and the flags of features that are not built yet (accepted, ignored, noted on stderr)
     bool serve = false;
     std::string eos_csv;
+    std::string steer_vectors;   // `STEER` v1 的方向表（GGUF 或 steer_vectors.json）：COLD 期一次读入并上卡
     std::vector<std::string> ignored;   // "--flag [value]" words that were accepted and ignored
     // the 12 GB fit (q4_tier.hpp)
     double vram_budget_gb = -1.0;       // --vram-budget GB: VRAM for the routed experts (default: what is left on the card minus the reserve)
@@ -113,6 +114,8 @@ bool parse_args(int argc, char** argv, Opts& o) {
         if (a == "--model" || a == "--native") o.model = next();
         else if (a == "--ple-gguf") o.ple = next();
         else if (a == "--serve") o.serve = true;
+        // `STEER` v1 的方向表：COLD 期一次读入并上卡；缺省不启用 steer（`STEER` 行会被拒成 `STEER_ERR` + 恒等）
+        else if (a == "--steer-vectors") o.steer_vectors = next();
         else if (a == "--chunk") o.max_tokens = std::atoi(next());
         else if (a == "--max-context") o.max_ctx = std::atoi(next());
         else if (a == "--gpu") o.device = std::atoi(next());
@@ -336,6 +339,10 @@ int main(int argc, char** argv) {
         std::printf("%s\n", mtp.report().c_str());
     }
     if (o.serve) {
+        // `STEER` v1 的 COLD 期：方向表 + 上卡 + 固定审计账本。失败只打印 `ERR steer_tables: ...`（注入恒等、服务继续）。
+        // 放在专家 / MTP 分配之后，让 `--vram-budget` 的显存规划不受这几 MiB 的固定表影响。
+        if (!o.steer_vectors.empty()) eng.steer_load(o.steer_vectors);
+        else std::fprintf(stderr, "strata-q4-lite: --steer-vectors not given: `STEER` lines are refused and the engine runs identically\n");
         ServeCfg sc;
         sc.max_ctx = o.max_ctx;
         sc.loop_passes = eo.loop_passes;
