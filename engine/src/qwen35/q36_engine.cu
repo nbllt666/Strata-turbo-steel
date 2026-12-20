@@ -1978,6 +1978,7 @@ struct Engine {
     std::vector<int> kv_dump_layers;      // 选中的主模型 QSA 层下标（升序）
     bool kv_dump_on = false;
     bool kv_dump_prompt = false;          // 仅 process() 的 prompt chunk forward 期间为 true
+    bool kv_dump_decode_mode = false;     // T5b 实验：STRATA_KV_DUMP_DECODE=1 时同时捕获 decode 单步（默认关闭）
     struct KvDumpLayer {
         int layer = -1;
         std::vector<float> q;              // [token][H][HD]
@@ -2033,10 +2034,15 @@ struct Engine {
         kv_dump_buf.clear();
         kv_dump_buf.resize(kv_dump_layers.size());
         for (size_t s = 0; s < kv_dump_layers.size(); ++s) kv_dump_buf[s].layer = kv_dump_layers[s];
+        const char* kv_dump_dec_env = std::getenv("STRATA_KV_DUMP_DECODE");
+        kv_dump_decode_mode = kv_dump_dec_env != nullptr && *kv_dump_dec_env != ' ' &&
+                              std::strcmp(kv_dump_dec_env, "0") != 0 && std::strcmp(kv_dump_dec_env, "false") != 0 &&
+                              std::strcmp(kv_dump_dec_env, "off") != 0;
         kv_dump_on = true;
         kv_dump_prompt = false;
         kv_dump_chunks = 0;
-        std::fprintf(stderr, "strata-q36: KV dump enabled -> %s (layers:", kv_dump_dir.c_str());
+        std::fprintf(stderr, "strata-q36: KV dump enabled -> %s (decode=%d layers:", kv_dump_dir.c_str(),
+                     kv_dump_decode_mode ? 1 : 0);
         for (int l : kv_dump_layers) std::fprintf(stderr, " %d", l);
         std::fprintf(stderr, ")\n");
     }
@@ -4971,8 +4977,13 @@ struct Engine {
             // a prompt cell of a picture request (its rotary position is in the table, its row a picture's) runs eagerly;
             // 绑定了单元的 steered 请求也一样：注入每层要发一次 launcher（kernel + D2H/H2D），不可能进 decode 图
             const bool steer_now = steer_active();
-            if (mtab_now || map_on || steer_now) forward(1, pos, 1, false, false, steer_now);
-            else graph_run(gs().g1, [&] { forward(1, pos, 1, use_graph, false); });
+            const bool kv_dump_step = kv_dump_on && kv_dump_decode_mode && !warming;
+            if (kv_dump_step) kv_dump_prompt = true;
+            if (mtab_now || map_on || steer_now || kv_dump_step)
+                forward(1, pos, 1, false, false, steer_now);
+            else
+                graph_run(gs().g1, [&] { forward(1, pos, 1, use_graph, false); });
+            if (kv_dump_step) kv_dump_prompt = false;
             mtab_now = nullptr;
             map_on = false;
             rows_deferred = false;
@@ -7365,6 +7376,7 @@ int strata::qwen35::run(int argc, char** argv) {
         E.process(&nx, 1, [](int64_t) {});
     }
     if (ff) std::fclose(ff);
+    if (!E.kv_dump_flush()) return 1;   // T5b 实验：prompt + decode 累积落盘（未开启 dump 时立即返回）
     std::printf("gen:");
     for (int t : gen) std::printf(" %d", t);
     std::printf("\n");

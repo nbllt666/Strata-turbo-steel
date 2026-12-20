@@ -12,6 +12,7 @@
 | 方向槽位 256 | `--steer-vectors` | 方向表槽位上限 16 → 256（旧 `max_dirs=16` 产物自动回退兼容） |
 | 请求级 bind/ack（GBIND） | 编译 `-DSTRATA_GBIND=ON` + 运行期 `--gbind` | `GBIND` / `BIND_OK` 行协议 |
 | 确定性专家槽位 | `--fixed-experts` | 固定专家槽位，残差 dump 逐 bit 可复现 |
+| decode KV dump（T5b，仅调试/复现） | 环境变量 `STRATA_KV_DUMP_DECODE=1` + `STRATA_KV_DUMP_DIR=<dir>` | 默认关闭；开启后在 `--kv fp16/fp32` 的 `--tokens` 路径同时捕获 prompt 与 decode 单步的 Q/K/V（层由 `STRATA_KV_DUMP_LAYERS` 选，默认 `3,15,27,39`）；配合 `--steer-json` 可采集 STEER 注入轨迹 KV |
 
 seal4 仅支持 `strata-q36`（`strata-q4-lite` 对 `--kv seal4_*` 直接退出码 2），v1 限制：单会话（拒绝 `--batch>1`）、无 `--vision`、拒绝 `--mtp>0` 与 `--kv-resident`、`--mtp 0` 时关闭 decode CUDA graph 与 GDN checkpoint resume。完整 fail-fast 清单见 `engine/src/qwen35/q36_engine.cu` 中 seal4 参数校验。
 
@@ -63,3 +64,15 @@ cmake --build build/engine/build-q36 --target strata-q36 -j
 - `seal4_lossless` 的「无损」仅指 codec 对 BF16 位型的重建 bit-exact；引擎 KV 为 FP16，写入前 `fp16→bf16`、读回 `bf16→fp16` 有舍入，真机输出与 `--kv fp16` 不保证逐 token 一致。
 - `seal4_q4` 为 4-bit 有损；默认参数下 `T < 336` 全部走 raw（与 fp16 一致）。
 - 性能未优化（sm86 上仅为正确性验证版），吞吐数据只作诊断。
+
+## 5. 调试/复现：STEER 注入轨迹 decode KV dump（T5b 增补）
+
+`STRATA_KV_DUMP_DIR` 默认只捕获 prompt chunk 的 Q/K/V（`--kv fp16/fp32`，`--tokens` 路径）。T5b 增补环境变量 **`STRATA_KV_DUMP_DECODE=1`**（默认关闭，未设置时行为与之前逐字节一致）：开启后 `process()` 的 decode 单步也会按 `STRATA_KV_DUMP_LAYERS`（默认 `3,15,27,39`）捕获 Q/K/V，并在程序末尾把 prompt+decode 合并落盘（`engine_meta.json` 的 `tokens` 为总 token 数）。配合 `--steer-json` 可复现注入轨迹测量（prompt prefill 不注入=W₁，decode 单步注入=W₂）。
+
+```bash
+STRATA_KV_DUMP_DIR=/tmp/kv_dump STRATA_KV_DUMP_LAYERS=3,15,27,39 STRATA_KV_DUMP_DECODE=1 CUDA_VISIBLE_DEVICES=0 ./build/engine/strata-q36 --native /path/to/model.gguf   --steer-vectors /path/to/steer_vectors_loadable.json --steer-json /tmp/steer_req.txt   --tokens <prompt_ids> --n <forced+1> --force <forced_ids>   --max-context 2048 --prefill 256 --mtp 0 --kv fp16 --expert-vram 8 --fixed-experts
+```
+
+- `--steer-json` 文件内容为一行 `STEER {<json>}`（与 serve 行协议同形）。
+- 该环境变量只影响 dump 捕获，不改推理数值（T5b 验证：prompt 段与 T1 金标准逐字节一致、注入层 3/15 逐位一致）。
+- 分析脚本与读数见 CX-S 父仓 `build/seal4/t5b_collect.py`、`t5b_analyze.py`、`data/reports/seal4/t5b_injection_consistency.{json,md}`。
