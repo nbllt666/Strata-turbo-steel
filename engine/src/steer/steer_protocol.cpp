@@ -920,6 +920,153 @@ std::string serialize_steer_ok(unsigned long long request_id, int units, int loa
   return out;
 }
 
+// ---------------------------------------------------------------------------------------------- GBIND (T9a)
+
+namespace {
+
+/// 64 个小写 hex（`candidate_execution_hash` 的线格式）。
+bool is_hex64(const std::string& s) {
+  if (s.size() != 64) return false;
+  for (char c : s) {
+    const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    if (!hex) return false;
+  }
+  return true;
+}
+
+bool parse_u64_dec(const std::string& s, unsigned long long& out) {
+  if (s.empty()) return false;
+  unsigned long long v = 0;
+  for (char c : s) {
+    if (c < '0' || c > '9') return false;
+    v = v * 10ull + (unsigned long long) (c - '0');
+  }
+  out = v;
+  return true;
+}
+
+bool parse_i32_dec(const std::string& s, int& out) {
+  if (s.empty()) return false;
+  long long v = 0;
+  for (char c : s) {
+    if (c < '0' || c > '9') return false;
+    v = v * 10 + (c - '0');
+    if (v > 1000000000LL) return false;
+  }
+  out = (int) v;
+  return true;
+}
+
+}  // namespace
+
+BindParseResult parse_bind_line(const std::string& line) {
+  BindParseResult res;
+  std::size_t i = 0;
+  const auto skip_ws = [&]() {
+    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+  };
+  const auto token = [&]() {
+    skip_ws();
+    const std::size_t b = i;
+    while (i < line.size() && line[i] != ' ' && line[i] != '\t') ++i;
+    return line.substr(b, i - b);
+  };
+
+  skip_ws();
+  const std::string_view keyword = "GBIND";
+  if (line.size() < keyword.size() || line.compare(0, keyword.size(), keyword) != 0) {
+    res.code = kSteerErrNotSteerLine;
+    res.message = "expected a line starting with 'GBIND'";
+    return res;
+  }
+  i = keyword.size();
+  const std::string rid_s = token();
+  const std::string hash_s = token();
+  const std::string dl_s = token();
+  skip_ws();
+  if (i >= line.size()) {
+    res.code = kBindErrHeader;
+    res.message = "GBIND needs 4 fields: <request_id> <hash|-> <deadline_ms> <json>";
+    return res;
+  }
+  const std::string json = line.substr(i);   // 剩下的全是 body：它自带空格
+
+  if (!parse_u64_dec(rid_s, res.cmd.request_id)) {
+    res.code = kBindErrHeader;
+    res.message = "request_id: not a decimal integer";
+    return res;
+  }
+  if (hash_s == "-") {
+    res.cmd.identity_release = true;
+  } else if (is_hex64(hash_s)) {
+    res.cmd.hash = hash_s;
+  } else {
+    res.code = kBindErrHash;
+    res.message = "hash: 64 lowercase hex digits or '-'";
+    return res;
+  }
+  if (!parse_i32_dec(dl_s, res.cmd.deadline_ms) || res.cmd.deadline_ms < 0 || res.cmd.deadline_ms > 5000) {
+    res.code = kBindErrDeadline;
+    res.message = "deadline_ms: [0, 5000]";
+    return res;
+  }
+
+  // body 就是一条 `STEER` body：转交 frozen 解析器（不复制任何数值校验）
+  const ParseResult body = parse_steer_line("STEER " + json);
+  if (!body.ok) {
+    res.code = body.code;
+    res.message = "body: " + body.message;
+    return res;
+  }
+  if (body.request.request_id != res.cmd.request_id) {
+    res.code = kBindErrHeader;
+    res.message = "request_id: GBIND says " + std::to_string(res.cmd.request_id) + ", the body says " +
+                  std::to_string(body.request.request_id);
+    return res;
+  }
+  res.cmd.request = body.request;
+  res.ok = true;
+  res.code = kSteerOk;
+  return res;
+}
+
+std::string serialize_bind_ok(unsigned long long request_id, const std::string& hash, bool applied,
+                              const std::string& state, int units, int loaded_dirs, double t2_ms, double t4_ms,
+                              double wait_ms, int deadline_ms) {
+  char buf[640];
+  std::snprintf(buf, sizeof buf,
+                "BIND_OK {\"request_id\":%llu,\"hash\":\"%s\",\"applied\":%s,\"state\":\"%s\",\"units\":%d,"
+                "\"loaded_dirs\":%d,\"t2_ms\":%.3f,\"t4_ms\":%.3f,\"wait_ms\":%.3f,\"deadline_ms\":%d}",
+                request_id, hash.c_str(), applied ? "true" : "false", state.c_str(), units, loaded_dirs, t2_ms, t4_ms,
+                wait_ms, deadline_ms);
+  return std::string(buf);
+}
+
+std::string serialize_bind_err(unsigned long long request_id, const std::string& code, const std::string& message,
+                               const std::string& phase, bool has_t2, double t2_ms) {
+  std::string esc;
+  escape_json_string(message, esc);
+  std::string out = "BIND_ERR {\"request_id\":";
+  out += std::to_string(request_id);
+  out += ",\"code\":\"";
+  out += code;
+  out += "\",\"message\":\"";
+  out += esc;
+  out += "\",\"phase\":\"";
+  out += phase;
+  out += "\",\"t2_ms\":";
+  if (has_t2) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%.3f", t2_ms);
+    out += b;
+  } else {
+    out += "null";
+  }
+  out += "}";
+  return out;
+}
+
+
 // ------------------------------------------------------------------------------------------------ audit roll-up
 
 int clamp_side_of(float clamp_lo, float clamp_hi) {

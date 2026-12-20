@@ -200,10 +200,15 @@ void device_checks(strata::steer::SteerTables& tables) {
   const int rc = tables.replicate_to_device(1, err);
   check(rc == strata::steer::kSteerTableOk, "replicate_to_device(1): " + err);
   check(tables.replicas() == 1, "replicas() == 1");
-  check(tables.device_dir_stride() == tables.num_layers * tables.hidden, "device dir stride == num_layers*hidden");
+  check(tables.active_layer_count() > 0, "活跃层已识别（NFR-1 稀疏分配）");
+  check(tables.device_dir_stride() == tables.active_layer_count() * tables.hidden,
+        "device dir stride == n_active*hidden（仅活跃层常驻）");
   check(tables.device_dirs(0) != nullptr && tables.device_axis(0) != nullptr, "device tables allocated");
-  check(tables.device_layer_dirs(0, 2) == tables.device_dirs(0) + 2 * tables.hidden,
-        "device_layer_dirs(l) == base + l*hidden（逐层切片不需要额外拷贝）");
+  check(tables.device_layer_dirs(0, 1) == tables.device_dirs(0),
+        "device_layer_dirs(first active layer 1) == base（active_index=0）");
+  check(tables.device_layer_dirs(0, 2) == tables.device_dirs(0) + 1 * tables.hidden,
+        "device_layer_dirs(l) == base + active_index(l)*hidden（紧凑切片）");
+  check(tables.device_layer_dirs(0, 0) == nullptr, "device_layer_dirs(inactive layer 0) == nullptr");
   check(tables.device_layer_dirs(0, tables.num_layers) == nullptr, "device_layer_dirs(out of range) == nullptr");
 
   // ω̃ [num_layers][1] / τ [num_layers] 合法上传
@@ -281,6 +286,22 @@ int main(int argc, char** argv) {
     check(t.direction(0, 0) != nullptr && all_zero(t.direction(0, 0), kHidden), "direction(0, 0) 是零行（layer 0 无方向）");
     check(t.assistant_axis(0) != nullptr && all_zero(t.assistant_axis(0), kHidden), "assistant_axis(0) 是零行");
     check(t.direction(kDirs, 1) == nullptr && t.assistant_axis(kLayers) == nullptr, "越界访问返回 nullptr");
+
+    // NFR-1：只常驻活跃层（layer 1..3 有非零方向；layer 0 恒非活跃），host 紧凑布局 [slot][active][hidden]
+    check(t.active_layer_count() == kLayers - 1 && t.active_layers.size() == 3 &&
+              t.active_layers[0] == 1 && t.active_layers[1] == 2 && t.active_layers[2] == 3,
+          "活跃层列表 = {1,2,3}（layer 0 非活跃）");
+    check(t.layer_is_active(1) && t.layer_is_active(3) && !t.layer_is_active(0),
+          "layer_is_active(1/3)=true, layer_is_active(0)=false");
+    int stride1 = 0, stride2 = 0, stride0 = 0;
+    const float* h1 = t.layer_dirs_host(1, stride1);
+    const float* h2 = t.layer_dirs_host(2, stride2);
+    const float* h0 = t.layer_dirs_host(0, stride0);
+    check(stride1 == 3 * kHidden && h2 == h1 + kHidden,
+          "layer_dirs_host 紧凑布局：dir_stride = n_active*hidden，相邻活跃层差 hidden");
+    check(h0 != nullptr && stride0 == kHidden && all_zero(h0, kDirs * kHidden),
+          "非活跃层 layer_dirs_host 返回共享零表（stride=hidden，全零）");
+    check(t.direction(0, 1) == h1 && t.direction(0, 2) == h2, "direction() 指向紧凑表对应活跃层槽行");
 
     double norm = 0.0;
     const float* a1 = t.assistant_axis(1);

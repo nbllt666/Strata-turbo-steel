@@ -14,14 +14,18 @@
 //      "directions":{"<slot>":{"<layer>":[floats...]}},"assistant_axis":{"<layer>":[floats...]}}
 //     只写 layer 1..num_layers-1；缺层 / 维度错 / 非有限 / 轴非单位化都返回错误码。
 //
-// 布局（与 §8 的固定 GPU 表一一对应，每卡一份完整全表）：
-//   dirs[slot][layer][d]  → device `[max_dirs][num_layers][hidden]`
-//   axis[layer][d]        → device `[num_layers][hidden]`
+// 布局（NFR-1：方向表只对「活跃层」常驻——layer ∈ [1, num_layers) 中至少一个槽存在非零方向行；layer 0 恒非活跃）：
+//   dirs[slot][active_idx][d] → device `[max_dirs][n_active][hidden]`
+//   axis[layer][d]            → device `[num_layers][hidden]`（全层，含 layer 0 零行）
 //   omega[layer][s] / tau[layer] → device `[num_layers][n_streams]` / `[num_layers]`
+// 加载/校验仍按文件声明的全层（JSON 必须带全层、GGUF 必须每槽 1..num_layers-1 齐全），校验通过后再压缩为
+// 仅活跃层常驻；非活跃层的方向行按全零处理，读取时走共享零表（语义与旧全层零行等价）。
 //
 // 逐层切片（kernel 的输入形态）不需要额外拷贝：`device_layer_dirs(gpu, l)` 返回
-// `dev_dirs + l*hidden`、行距 `num_layers*hidden`，正好使 `dir_table + slot*dir_stride + d` 命中
-// `dirs[slot][l][d]`（kernel 只读 d ∈ [0, hidden)）。
+// `dev_dirs + active_index(l)*hidden`、行距 `n_active*hidden`（非活跃层返回 nullptr），正好使
+// `dir_table + slot*dir_stride + d` 命中活跃层的 `dirs[slot][active_idx][d]`（kernel 只读 d ∈ [0, hidden)）。
+// path-B launcher 的 host 视图用 `layer_dirs_host(l, stride)`：活跃层指向紧凑表，非活跃层指向共享零表
+// （stride = hidden），保持与改前零方向行一致的注入/审计语义。
 #pragma once
 
 #include <cstddef>
@@ -69,19 +73,29 @@ struct SteerTables {
   int max_dirs = 0;      ///< 方向槽位数（≤ kMaxDirs = 16）
   std::string format;    ///< "gguf" / "json"（`load()` 成功后写入）
 
-  std::vector<float> dirs;              ///< `[max_dirs][num_layers][hidden]`（行优先，缺省全 0）
+  std::vector<float> dirs;              ///< `[max_dirs][n_active][hidden]`（仅活跃层常驻；行优先）
   std::vector<float> axis;              ///< `[num_layers][hidden]`（layer 0 零行）
   std::vector<unsigned char> has_slot;  ///< `[max_dirs]`：该槽是否真的带方向（0 = 空槽，整列为零）
+  std::vector<int> active_layers;       ///< 活跃层号（升序，∈ [1, num_layers)）；dirs 的第二维按它排列
 
   /// 读文件并校验（自动判定 GGUF / JSON）。成功返回 kSteerTableOk。
   /// 期望值全部由调用方给出（不在这里假设模型常数）：hidden / num_layers / max_dirs。
   /// 失败时 `err` 给出首个违约点，对象保持“空表 + 已释放”的状态（调用方降级恒等）。
   int load(const std::string& path, int hidden, int num_layers, int max_dirs, std::string& err);
 
-  /// 方向行 `v̂`（CPU）：`dirs + (slot*num_layers + layer)*hidden`；空槽返回全零行。
+  /// 方向行 `v̂`（CPU）：活跃层 `dirs + (slot*n_active + active_index(layer))*hidden`；
+  /// 空槽 / 非活跃层（含 layer 0）返回共享全零行（与改前零行等价，非 nullptr）。
   const float* direction(int slot, int layer) const;
   /// Assistant Axis 行 `â_ℓ`（CPU）：`axis + layer*hidden`。
   const float* assistant_axis(int layer) const;
+
+  /// 活跃层数量 / 某层是否活跃（layer 0 恒 false；越界 false）。
+  int active_layer_count() const { return static_cast<int>(active_layers.size()); }
+  bool layer_is_active(int layer) const;
+  /// path-B launcher 的 host 方向表视图：返回 dir_table 基址并写出 slot 行距 `dir_stride`。
+  /// 活跃层 → 紧凑表 `dirs + active_index*hidden`、行距 `n_active*hidden`；
+  /// 非活跃层（方向行全零）→ 共享零表 `[max_dirs][hidden]`（惰性分配，每槽一行零）、行距 `hidden`。
+  const float* layer_dirs_host(int layer, int& dir_stride) const;
 
   /// 把整份全表复制到前 `devices` 张卡（每卡一份完整副本；COLD 期一次）。
   /// 已复制过时先 `free()` 再重新分配（幂等）。成功返回 kSteerTableOk。
@@ -93,11 +107,11 @@ struct SteerTables {
 
   // ---- device 视图（每卡一份；gpu 越界返回 nullptr）----
   int replicas() const { return static_cast<int>(dev_dirs_.size()); }
-  int device_dir_stride() const { return num_layers * hidden; }  ///< 方向表的 slot 行距
+  int device_dir_stride() const { return active_layer_count() * hidden; }  ///< 紧凑方向表的 slot 行距
 
   const float* device_dirs(int gpu) const;
   const float* device_axis(int gpu) const;
-  const float* device_layer_dirs(int gpu, int layer) const;      ///< = device_dirs(gpu) + layer*hidden
+  const float* device_layer_dirs(int gpu, int layer) const;      ///< = device_dirs(gpu) + active_index(layer)*hidden；非活跃 nullptr
   const float* device_omega(int gpu) const;                      ///< `[num_layers][n_streams]`，未上传为 nullptr
   const float* device_layer_omega(int gpu, int layer) const;     ///< 长度 n_streams
   const float* device_tau(int gpu) const;                        ///< `[num_layers]`，未上传为 nullptr
@@ -111,7 +125,12 @@ struct SteerTables {
   int load_json(const std::string& path, std::string& err);
   int load_gguf(const std::string& path, std::string& err);
   void reset(int hidden, int num_layers, int max_dirs);
+  /// 全层加载/校验完成后：识别活跃层并把 `dirs` 压缩为 `[max_dirs][n_active][hidden]`。
+  void finalize_active_layers();
 
+  std::vector<int> layer_active_index_;   ///< `[num_layers]` → 活跃层索引；-1 = 非活跃
+  std::vector<float> zero_row_;           ///< `[hidden]` 共享零行（`direction()` 的非活跃 / 空槽返回）
+  mutable std::vector<float> zero_dirs_;  ///< 惰性共享零表 `[max_dirs][hidden]`（非活跃层的 path-B host 视图）
   std::vector<float*> dev_dirs_;
   std::vector<float*> dev_axis_;
   std::vector<float*> dev_omega_;

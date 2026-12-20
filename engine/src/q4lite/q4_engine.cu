@@ -412,6 +412,14 @@ void Q4Engine::steer_load(const std::string& path) {
     };
     std::string err;
     int rc = s.tables.load(path, N, n_layers, strata::steer::kMaxDirs, err);
+    if (rc == strata::steer::kSteerTableErrDirs) {
+        // 旧产物兼容（max_dirs=16）：加载器要求文件声明值 == 期望值，这里按 v1 冻结的 16 槽上界重读一次。
+        std::string legacy_err;
+        rc = s.tables.load(path, N, n_layers, strata::steer::kLegacyMaxDirs, legacy_err);
+        if (rc != strata::steer::kSteerTableOk) {
+            err = legacy_err;
+        }
+    }
     if (rc != strata::steer::kSteerTableOk) { fail(err); return; }
     rc = s.tables.replicate_to_device(1, err);   // 单卡引擎：一份完整副本（§13.4）
     if (rc != strata::steer::kSteerTableOk) { fail(err); return; }
@@ -587,10 +595,11 @@ bool Q4Engine::steer_inject_layer(int layer, int T, cudaStream_t st) {
     }
     const float eps[strata::steer::kGroupCount] = {s.epsilon[0], s.epsilon[1]};
     std::string err;
+    int dir_stride = 0;
+    const float* dir_table = s.tables.layer_dirs_host(layer, dir_stride);  // 仅活跃层常驻；非活跃层走共享零表
     const int rc = strata::steer::steer_apply_layer_launch_pathb(
         s.res_host, T, S, N, s.units + s.unit_base[layer], n,
-        s.tables.dirs.data() + static_cast<size_t>(layer) * static_cast<size_t>(N),   // 逐层切片（§13.3）
-        s.tables.device_dir_stride(), s.tables.assistant_axis(layer),
+        dir_table, dir_stride, s.tables.assistant_axis(layer),
         s.omega.data() + static_cast<size_t>(layer) * static_cast<size_t>(S), s.tau[static_cast<size_t>(layer)], eps,
         audit, audit_cap, nullptr, err, nullptr);
     if (rc != 0) {

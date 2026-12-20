@@ -25,7 +25,8 @@ namespace strata::steer {
 inline constexpr int kProtocolVersion = 1;
 inline constexpr int kMaxStreams = 4;    ///< qwen4 (4 hc streams) / qwen3.6 (1) - the template's upper bound
 inline constexpr int kMaxUnits = 64;     ///< §7.1 `audit.max_units` upper bound and the flat unit array's capacity
-inline constexpr int kMaxDirs = 16;      ///< `direction.<slot>.<l>`, dir_slot ∈ [0, 16)
+inline constexpr int kMaxDirs = 256;     ///< `direction.<slot>.<l>`, dir_slot ∈ [0, 256)
+inline constexpr int kLegacyMaxDirs = 16;///< v1 冻结的 16 槽上界：旧 `steer_vectors.json`（max_dirs=16）与 q4-lite 沿用
 inline constexpr int kLayerMin = 1;      ///< layer 0 has no direction (§7.2)
 inline constexpr int kLayerMax = 39;
 inline constexpr int kGroupCount = 2;    ///< epsilon[0] = GDN / epsilon[1] = QSA
@@ -65,7 +66,7 @@ enum SteerErrCode : int {
   kSteerErrEpsilon = 6,        ///< `epsilon` 不是两项、或任一项非有限 / ≤ 0
   kSteerErrUnits = 7,          ///< `units` 非数组 / 长度 > 64 / `enabled=true` 但为空
   kSteerErrLayer = 8,          ///< `layer` ∉ [1,39]
-  kSteerErrDirSlot = 9,        ///< `dir_slot` ∉ [0,16)
+  kSteerErrDirSlot = 9,        ///< `dir_slot` ∉ [0,kMaxDirs)（256）
   kSteerErrLayerGroup = 10,    ///< `layer_group` ∉ {0,1}
   kSteerErrUnitValue = 11,     ///< alpha_abs / g / g_raw / p_bar 非有限，或 inv_sigma 非正 / 非有限
   kSteerErrClampSide = 12,     ///< clamp_lo / clamp_hi 为 NaN，或两侧同为 ±INF（`none` 档非法）
@@ -76,6 +77,10 @@ enum SteerErrCode : int {
   kSteerErrTau = 17,           ///< `tau_layer` 任一项 < 0 / 非有限，或与 omega 行数不一致
   kSteerErrOmega = 18,         ///< `omega_tilde_layer` 行宽 ≠ n_streams / 有负值 / 行和偏离 1 超容差
   kSteerErrAudit = 19,         ///< `audit` 字段非法（max_units ∉ (0,64] / max_tokens < 0 / 类型错）
+  // --- GBIND v1（T9a）：只追加，0–19 的取值与语义保持冻结 ---
+  kBindErrHeader = 20,         ///< `GBIND` 的 rid / hash / deadline 三个头字段语法错（含 body 的 request_id 不一致）
+  kBindErrHash = 21,           ///< hash 既不是 64 个小写 hex，也不是单个 `-`（显式恒等释放）
+  kBindErrDeadline = 22,       ///< deadline_ms ∉ [0, 5000]
 };
 
 /// 错误码的稳定短名（只用于日志与文档，不进入线上 `STEER_ERR` 行）。
@@ -128,6 +133,38 @@ std::string serialize_steer_err(int code, const std::string& message);
 /// `STEER_OK {"request_id":R,"units":N,"loaded_dirs":M}`：控制行被接受（方向表在 COLD 期已加载，M 为本次用到的
 /// dir_slot 去重数；0 = enabled=false 或无 unit）。
 std::string serialize_steer_ok(unsigned long long request_id, int units, int loaded_dirs);
+
+// ---------------------------------------------------------- GBIND（T9a：请求级 bind + ack；见 engine_patch/GBIND_DESIGN.md）
+/// `GBIND <request_id> <hash|-> <deadline_ms> <json>` 的结构化产物。
+/// `json` 与 `STEER` 的 body **逐字段相同**：本层只剥前缀，数值校验一律转交 `parse_steer_line()`（不复制第二套契约）。
+struct BindCommand {
+  unsigned long long request_id = 0;
+  bool identity_release = false;   ///< `hash == "-"`：显式恒等释放（只提前关闭窗口，不产生 `applied=true`）
+  std::string hash;                ///< 64 个小写 hex；identity_release 时为空
+  int deadline_ms = 0;             ///< 相对 t2 的等待预算（客户端声明；引擎以此校验"是否还在预算内"）
+  SteerRequest request;            ///< 由 `parse_steer_line("STEER " + json)` 产出
+};
+
+struct BindParseResult {
+  bool ok = false;
+  int code = kSteerOk;
+  std::string message;
+  BindCommand cmd;
+};
+
+/// 解析一条 `GBIND` 行（已去掉行尾 `\r` / `\n`）。
+BindParseResult parse_bind_line(const std::string& line);
+
+/// `BIND_OK {"request_id":R,"hash":"…","applied":true|false,"state":"applied|identity_release","units":N,
+///           "loaded_dirs":M,"t2_ms":a,"t4_ms":b,"wait_ms":c,"deadline_ms":D}`。
+/// `applied=true` 的写点在全引擎**唯一**（INV-B3）；`identity_release` 时 `applied=false`、`units=0`。
+std::string serialize_bind_ok(unsigned long long request_id, const std::string& hash, bool applied,
+                              const std::string& state, int units, int loaded_dirs, double t2_ms, double t4_ms,
+                              double wait_ms, int deadline_ms);
+
+/// `BIND_ERR {"request_id":R,"code":"late|bind_busy|…","message":"…","phase":"…","t2_ms":a|null}`。
+std::string serialize_bind_err(unsigned long long request_id, const std::string& code, const std::string& message,
+                               const std::string& phase, bool has_t2, double t2_ms);
 
 // -------------------------------------------------------------------------------------------- audit
 /// `clamp_side`（派生自 clamp_lo / clamp_hi 的有限性，与 cx_steer.audit.derive_clamp_side 同口径）。

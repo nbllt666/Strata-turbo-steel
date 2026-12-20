@@ -130,6 +130,7 @@ std::vector<ParseCase> build_cases() {
                                                                   "1.5", "-3.4e38", "1.6") + "]"),
                true, 0});
   c.push_back({"dir_slot_15", make_line("4", "[" + make_unit("39", "15") + "]"), true, 0});
+  c.push_back({"dir_slot_255", make_line("4", "[" + make_unit("39", "255") + "]"), true, 0});   // kMaxDirs=256 的上界内
   c.push_back({"omega_tau_present", make_line("4", "[" + u4 + "]", omega_tau_extra(2, 4)), true, 0});
   c.push_back({"audit_block", make_line("4", "[" + u4 + "]",
                                        ",\"audit\":{\"enabled\":true,\"max_units\":64,\"max_tokens\":4096}"),
@@ -162,7 +163,7 @@ std::vector<ParseCase> build_cases() {
                strata::steer::kSteerErrLayer});
   c.push_back({"layer_40", make_line("4", "[" + make_unit("40") + "]"), false,
                strata::steer::kSteerErrLayer});
-  c.push_back({"dir_slot_16", make_line("4", "[" + make_unit("31", "16") + "]"), false,
+  c.push_back({"dir_slot_256", make_line("4", "[" + make_unit("31", "256") + "]"), false,
                strata::steer::kSteerErrDirSlot});
   c.push_back({"layer_group_2", make_line("4", "[" + make_unit("31", "3", "2") + "]"), false,
                strata::steer::kSteerErrLayerGroup});

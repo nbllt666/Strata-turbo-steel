@@ -26,6 +26,8 @@
 #include "strata/core/peer_experts.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/q36_prompt_route.hpp"
+#include "strata/kernels/kv_seal4_lossless.hpp"   // T4: --kv seal4_lossless page codec (T2)
+#include "strata/kernels/kv_seal4_trellis.hpp"    // T4: --kv seal4_q4 sealed-block trellis (T3)
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_fused.hpp"
 #include "strata/prefill/fused_tile_rule.hpp"
@@ -104,21 +106,74 @@ constexpr int kThreads = 256;
 // K channels make a correctness problem rather than a rounding one.  The rotation spreads a head's outliers over
 // all 256 dimensions before the codes are rounded.  It is orthonormal, so norms and dot products are unchanged:
 // <Hq, Hk> = <q, k>, and the output, a mix of rotated V, is rotated back with the same transform.
-enum KvMode { KV_FP32 = 0, KV_FP16 = 1, KV_INT8 = 2, KV_Q4 = 3 };
+// seal4 (T4, opt-in): seal4_lossless = KVSeal-style lossless BF16 page format (16-token pages, 32 B header, 12-bit
+// main codes + bounded escape table, RAW fallback); seal4_q4 = SealKV-style 4-bit sealed-block trellis K4V4 (sink P,
+// recent window W, sealed blocks B, seal distance delta; unsealed cells stay FP16). Both are opt-in and only touch
+// their own branch: fp32 / fp16 / int8 / q4 below are unchanged.
+enum KvMode { KV_FP32 = 0, KV_FP16 = 1, KV_INT8 = 2, KV_Q4 = 3, KV_SEAL4_LOSSLESS = 4, KV_SEAL4_Q4 = 5 };
 inline const char* kv_name(int m) {
-    return m == KV_FP32 ? "fp32" : m == KV_FP16 ? "fp16" : m == KV_INT8 ? "fp8 (int8)" : "fp4 (q4_0, rotated)";
+    return m == KV_FP32 ? "fp32" : m == KV_FP16 ? "fp16" : m == KV_INT8 ? "fp8 (int8)"
+         : m == KV_Q4 ? "fp4 (q4_0, rotated)" : m == KV_SEAL4_LOSSLESS ? "seal4_lossless" : "seal4_q4";
 }
-/// Bytes of one KV head's row (one cell) of K or V: 32 / 16 / 8 bits, or 4 bits packed two to a byte.
+/// seal4 frame / page parameters (--seal4-sink / --seal4-window / --seal4-block / --seal4-delta; T1 design §2.3).
+struct Seal4Cfg {
+    int block = 128, window = 256, sink = 16, delta = 192;
+};
+inline bool kv_is_seal4(int m) { return m == KV_SEAL4_LOSSLESS || m == KV_SEAL4_Q4; }
+/// seal4_lossless pool bytes of one part (K or V) of one layer: ceil(ctx/16) full-page slots at the worst-case
+/// compressed page size (32 B header + 12288 B main stream + 2*512 B escape cap = 13344 B) plus 16416 B slack for
+/// RAW full pages and the partial tail page. Pages are packed in token order; all metadata is included.
+inline size_t seal4_lossless_pool_bytes_part(size_t ctx) {
+    const size_t n_pages = (ctx + 15u) / 16u;
+    return n_pages * (size_t) K::KV_SEAL4_COMPRESSED_MAX_PAGE_BYTES + (size_t) K::KV_SEAL4_MAX_PAGE_BYTES;
+}
+/// Maximum sealed blocks of one part for a context of ctx tokens: k = max(0, floor((ctx - P - delta) / B)).
+inline int64_t seal4_q4_max_blocks(size_t ctx, const Seal4Cfg& c) {
+    const int64_t t = (int64_t) ctx - (int64_t) c.sink - (int64_t) c.delta;
+    return t > 0 ? t / c.block : 0;
+}
+/// Serialized bytes of one sealed block of one part (header 16 B + block mean fp16 + per-token scale fp16 + 4-bit codes).
+inline size_t seal4_q4_block_bytes(int B, size_t n_head_kv, size_t head_dim) {
+    return (size_t) K::kv_seal4_tr_block_bytes_for(B, (int) n_head_kv, (int) head_dim).total;
+}
+/// seal4_q4 pool bytes of one part of one layer: FP16 sink + recent-window ring (sink + block + delta slots, each
+/// n_head_kv*head_dim halves) + the maximum sealed block slots (each 34320 B at the default B=128, HKV=2, HD=256).
+inline size_t seal4_q4_pool_bytes_part(size_t ctx, size_t n_head_kv, size_t head_dim, const Seal4Cfg& c) {
+    const size_t raw = (size_t) (c.sink + c.block + c.delta) * n_head_kv * head_dim * 2u;
+    return raw + (size_t) seal4_q4_max_blocks(ctx, c) * seal4_q4_block_bytes(c.block, n_head_kv, head_dim);
+}
+/// Bytes of one KV head's row (one cell) of K or V: 32 / 16 / 8 bits, or 4 bits packed two to a byte. The seal4 modes
+/// do not store per-cell rows (paged / sealed-block pools): their bytes are billed through the seal4_* helpers above
+/// (kv_tok_bytes / kv_bytes_per_token_layer); these two return the 16-bit raw width for reference only.
 inline size_t kv_row_bytes(size_t head_dim, int m) {
-    return m == KV_FP32 ? head_dim * 4 : m == KV_FP16 ? head_dim * 2 : m == KV_INT8 ? head_dim : head_dim / 2;
+    return m == KV_FP32 ? head_dim * 4 : m == KV_FP16 ? head_dim * 2 : m == KV_INT8 ? head_dim
+         : m == KV_Q4 ? head_dim / 2 : head_dim * 2;
 }
 /// The extra scale bytes of that row: int8 one float per cell, q4 one fp16 per 32 values, else none.
 inline size_t kv_scale_bytes(size_t head_dim, int m) {
     return m == KV_INT8 ? 4 : m == KV_Q4 ? (head_dim / 32) * 2 : 0;
 }
-/// K and V of every attention layer, per token: the number the sizing and the start line both use.
-inline size_t kv_tok_bytes(size_t n_head_kv, size_t head_dim, size_t n_attn, int m) {
+/// K and V of every attention layer, per token: the number the sizing and the start line both use. For seal4 the
+/// average over the context (rounded up so kv_tok_bytes(...) * ctx covers the whole pool) includes all page / block
+/// metadata; pass ctx and s4 (the non-seal4 value is identical to the original expression).
+inline size_t kv_tok_bytes(size_t n_head_kv, size_t head_dim, size_t n_attn, int m, size_t ctx = 0,
+                           const Seal4Cfg* s4 = nullptr) {
+    if (m == KV_SEAL4_LOSSLESS && ctx > 0u) {
+        const size_t per = seal4_lossless_pool_bytes_part(ctx);
+        return (2u * per * n_attn + ctx - 1u) / ctx;
+    }
+    if (m == KV_SEAL4_Q4 && ctx > 0u && s4 != nullptr) {
+        const size_t per = seal4_q4_pool_bytes_part(ctx, n_head_kv, head_dim, *s4);
+        return (2u * per * n_attn + ctx - 1u) / ctx;
+    }
     return n_head_kv * (kv_row_bytes(head_dim, m) + kv_scale_bytes(head_dim, m)) * 2 * n_attn;
+}
+/// Bytes per token of one attention layer's K + V (the start line's KiB/token = this / 1024).
+inline double kv_bytes_per_token_layer(size_t n_head_kv, size_t head_dim, int m, size_t ctx, const Seal4Cfg* s4) {
+    if (m == KV_SEAL4_LOSSLESS && ctx > 0u) return 2.0 * (double) seal4_lossless_pool_bytes_part(ctx) / (double) ctx;
+    if (m == KV_SEAL4_Q4 && ctx > 0u && s4 != nullptr)
+        return 2.0 * (double) seal4_q4_pool_bytes_part(ctx, n_head_kv, head_dim, *s4) / (double) ctx;
+    return (double) (n_head_kv * (kv_row_bytes(head_dim, m) + kv_scale_bytes(head_dim, m)) * 2);
 }
 constexpr int kChunkCells = 256;   // attention split-K chunk
 constexpr int kConvTile = 16;     // tokens per block of the prompt conv (k_conv_seq tile mode)
@@ -858,6 +913,101 @@ __global__ void k_kv_q4_f16(const int8_t* kc, const int8_t* vc, const __half* ks
     k16[o] = __float2half(kb[d]);
     v16[o] = __float2half(vb[d]);
 }
+// ---- seal4 (T4): helpers around the T2 page codec and the T3 trellis kernels. Correct-first: values are moved
+// through FP16 scratch (k16 / v16 for the prompt, decode into the same scratch for the non-GEMM path) and the
+// attention kernels then read plain FP16; no fused decode-attention kernel in this first version.
+/// seal4_lossless: assemble one page's canonical BF16 values [kvh][cell][head_dim] for the cells written so far.
+/// `scratch` holds the new FP16 rows (layout [kvh][ctx][pos][HD], from k_attn_prep_h into k16 / v16); cells before
+/// `old_cells` are copied as BF16 bits from the existing RAW partial page (payload at old_page + 32, layout
+/// [kvh][old_cells][HD]); new cells are the FP16 values converted to BF16 (round-to-nearest-even).
+__global__ void k_seal4_lossless_assemble(const uint8_t* __restrict__ old_page, int old_cells,
+                                          const uint16_t* __restrict__ scratch, int ctx, int page_start,
+                                          int total_cells, int HKV, int HD, uint16_t* __restrict__ out) {
+    const int total = total_cells * HKV * HD;
+    for (int i = threadIdx.x; i < total; i += blockDim.x) {
+        const int d = i % HD;
+        const int rest = i / HD;
+        const int cell = rest % total_cells;
+        const int kvh = rest / total_cells;
+        uint16_t val = 0;
+        if (cell < old_cells) {
+            const int idx = (kvh * old_cells + cell) * HD + d;
+            const uint8_t* p = old_page + 32 + 2 * (size_t) idx;
+            val = (uint16_t) (p[0] | ((uint16_t) p[1] << 8));
+        } else {
+            const int pos = page_start + cell;
+            const uint16_t hb = scratch[((size_t) kvh * ctx + pos) * HD + d];
+            const float f = __half2float(__ushort_as_half(hb));
+            const uint32_t u = __float_as_uint(f);
+            const uint32_t rounded = u + 0x7FFFu + ((u >> 16) & 1u);   // FP32 -> BF16 round-to-nearest-even
+            val = (uint16_t) (rounded >> 16);
+        }
+        out[i] = val;
+    }
+}
+/// seal4_lossless: decoded BF16 page values [kvh][cells][HD] -> FP16 cache scratch [kvh][ctx][page_start + cell][HD].
+__global__ void k_seal4_lossless_scatter(const uint16_t* __restrict__ vals, int n_cells, int ctx, int page_start,
+                                         int HKV, int HD, uint16_t* __restrict__ dst) {
+    const int total = n_cells * HKV * HD;
+    for (int i = threadIdx.x; i < total; i += blockDim.x) {
+        const int d = i % HD;
+        const int rest = i / HD;
+        const int cell = rest % n_cells;
+        const int kvh = rest / n_cells;
+        const float f = __uint_as_float((uint32_t) vals[i] << 16);   // BF16 -> FP32
+        const uint16_t hb = __half_as_ushort(__float2half_rn(f));
+        dst[((size_t) kvh * ctx + page_start + cell) * HD + d] = hb;
+    }
+}
+/// seal4_q4: copy a chunk's new FP16 rows ([kvh][ctx][pos][HD]) to the per-layer raw ring ([slot][HKV][HD]),
+/// slot(pos) = pos (sink, pos < P) else P + (pos - P) % R with R = B + delta.
+__global__ void k_seal4_q4_copy_chunk(const uint16_t* __restrict__ kchunk, const uint16_t* __restrict__ vchunk,
+                                      uint16_t* __restrict__ kraw, uint16_t* __restrict__ vraw, int64_t p_begin,
+                                      int n, int P, int R, int ctx, int HKV, int HD) {
+    const int blk = blockIdx.x;
+    if (blk >= n) return;
+    const int pos = (int) (p_begin + blk);
+    const int slot = pos < P ? pos : P + (pos - P) % R;
+    const int d = threadIdx.x;
+    for (int kvh = 0; kvh < HKV; ++kvh) {
+        const size_t sidx = ((size_t) kvh * ctx + pos) * HD + d;
+        const size_t didx = ((size_t) slot * HKV + kvh) * HD + d;
+        kraw[didx] = kchunk[sidx];
+        vraw[didx] = vchunk[sidx];
+    }
+}
+/// seal4_q4: gather the unsealed cells (sink [0, P) and tail [b_seal_end, npos)) from the raw ring into the FP16
+/// cache scratch [kvh][ctx][pos][HD]; sealed cells are left for the decoded blocks.
+__global__ void k_seal4_q4_gather_raw(const uint16_t* __restrict__ raw, uint16_t* __restrict__ dst, int npos, int P,
+                                      int R, int b_seal_end, int ctx, int HKV, int HD) {
+    const int pos = blockIdx.x;
+    if (pos >= npos) return;
+    int slot;
+    if (pos < P) slot = pos;
+    else if (pos >= b_seal_end) slot = P + (pos - P) % R;
+    else return;
+    const int d = threadIdx.x;
+    for (int kvh = 0; kvh < HKV; ++kvh)
+        dst[((size_t) kvh * ctx + pos) * HD + d] = raw[((size_t) slot * HKV + kvh) * HD + d];
+}
+/// seal4_q4: gather one sealed block's FP16 originals from the raw ring into token-major [B][HKV][HD] (T3 input).
+__global__ void k_seal4_q4_gather_block(const uint16_t* __restrict__ raw, uint16_t* __restrict__ dst, int tok_start,
+                                        int P, int R, int HKV, int HD) {
+    const int t = blockIdx.x;
+    const int d = threadIdx.x;
+    const int slot = P + ((tok_start + t) - P) % R;
+    for (int kvh = 0; kvh < HKV; ++kvh)
+        dst[((size_t) t * HKV + kvh) * HD + d] = raw[((size_t) slot * HKV + kvh) * HD + d];
+}
+/// seal4_q4: scatter a decoded block (token-major [B][HKV][HD] FP16 bits) into the cache scratch [kvh][ctx][pos][HD].
+__global__ void k_seal4_q4_scatter(const uint16_t* __restrict__ src, uint16_t* __restrict__ dst, int tok_start,
+                                   int n_tokens, int ctx, int HKV, int HD) {
+    const int t = blockIdx.x;
+    if (t >= n_tokens) return;
+    const int d = threadIdx.x;
+    for (int kvh = 0; kvh < HKV; ++kvh)
+        dst[((size_t) kvh * ctx + tok_start + t) * HD + d] = src[((size_t) t * HKV + kvh) * HD + d];
+}
 /// The prompt's causal softmax: row (h, t) of S (ld floats, P cells) -> softmax(S * scale) over the cells
 /// [0, pos0 + t], 0 past them, as FP16 probabilities (S16, the same row offsets, ld halves).  grid (T, H), block 256.
 __global__ void k_attn_softmax16(const float* S, __half* S16, int ld, int T, int P, int pos0, float scale) {
@@ -1573,11 +1723,27 @@ struct ImgKey {
     bool operator==(const ImgKey& o) const { return cell == o.cell && n == o.n && hash == o.hash; }
 };
 
+/// Host-side seal4 state of one attention layer (single session: --kv seal4_* rejects --batch > 1).
+struct Seal4State {
+    // seal4_lossless: per part (0 = K, 1 = V) page offsets / lengths in the layer's page arena and the write cursor
+    std::vector<uint32_t> page_off[2], page_len[2];
+    size_t cursor[2] = {0, 0};
+    // seal4_q4: sealed blocks already encoded into the block pool, per part
+    int64_t q4_encoded[2] = {0, 0};
+};
+
 struct Engine {
     const Model* m = nullptr;
     cudaStream_t st = nullptr;
     int ctx = 32768, tmax = 512;
     int kv_mode = KV_FP32;   // --kv: the K / V caches' width (fp32 default; fp16 / int8 / fp4 buy context)
+    int seal4_block = 128, seal4_window = 256, seal4_sink = 16, seal4_delta = 192;   // --seal4-* (seal4_q4 frame)
+    Seal4Cfg seal4_cfg() const {
+        Seal4Cfg c;
+        c.block = seal4_block; c.window = seal4_window; c.sink = seal4_sink; c.delta = seal4_delta;
+        return c;
+    }
+    bool seal4_mode() const { return kv_is_seal4(kv_mode); }
     std::string dump_profile;   // --dump-expert-profile PATH: the routing counts as an STRP profile
     // --peer-device N: the second card's expert tier.  q36 keeps its own blob layout, so this is a direct loader - one
     // arena on the peer device and a slot table per layer - never strata::core::PeerExperts, whose ExpertSource
@@ -1639,6 +1805,21 @@ struct Engine {
     int n_chunk = 0, att_rows = 0;   // attention partials: att_rows query rows x n_chunk chunks
     std::vector<float*> conv, S, kc, vc;   // per layer; the MTP block's K / V at index n_layers: the CURRENT session's (select)
     std::vector<float*> ksc, vsc;          // --kv int8 / fp4 only: K / V scales per layer (else null)
+    // seal4 (T4): per layer the K / V pools (lossless page arena or q4 sealed-block pool) and the q4 FP16 raw ring
+    std::vector<uint8_t*> kseal, vseal;
+    std::vector<__half*> kraw, vraw;
+    std::vector<Seal4State> s4st;          // seal4 host state per layer (pages / cursor / encoded blocks)
+    // seal4 device scratch, shared across layers (the host serializes the encode / decode calls on st)
+    uint16_t *s4_values = nullptr, *s4_dec16 = nullptr;   // lossless assemble input / decode output (8192 u16)
+    uint8_t* s4_enc = nullptr;                            // lossless encode output (KV_SEAL4_MAX_PAGE_BYTES)
+    uint32_t *s4_total = nullptr, *s4_consumed = nullptr;
+    int *s4_enc_status = nullptr, *s4_dec_status = nullptr;   // decode status per (part, page)
+    uint16_t *s4_blk_raw = nullptr, *s4_blk_dec = nullptr;    // q4 [B][HKV][HD] FP16 bits (T3 input / output)
+    std::vector<float> s4_table_h;                        // q4 codebook (host [1024])
+    float* s4_table_d = nullptr;                          // q4 codebook (device [1024])
+    void *s4_enc_ws = nullptr, *s4_dec_ws = nullptr;      // T3 encode / decode workspaces
+    K::kv_seal4_tr_encode_workspace s4_enc_ws_desc{};
+    K::kv_seal4_tr_decode_workspace s4_dec_ws_desc{};
     // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
     static constexpr int kVerify = 8;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
@@ -1688,32 +1869,51 @@ struct Engine {
     // COLD 期一次：方向表（host 全表 + 一份 device 副本）、缺省 ω̃ / τ、固定审计账本、路径 B 的 host 暂存。
     // 每请求：一套 flat unit（≤ 64，按 layer 切片）+ 可选的三表行 + 审计行数。注入只在 generation 相位
     // （`forward(..., steer_phase=true)`）；prefill 与 verify 窗口的 forward 不传该标志，因此不注入。
+    /// 绑定来源（T9a）：`ProvRequest` 只由检查点里成功的 `GBIND` 写出；`DONE` 之后必须回到 `ProvNone`（INV-B1）。
+    enum Provenance { ProvNone = 0, ProvSticky = 1, ProvRequest = 2 };
     struct SteerRun {
         static constexpr int kAuditRows = 8192;   // 审计账本的 token 容量（COLD 期固定 cudaMalloc，§9 8B/unit/token）
         strata::steer::SteerTables tables;        // 方向表：dirs[slot][layer][hidden] + axis[layer][hidden]
         bool tables_ok = false;                   // load + replicate_to_device + upload_omega_tau 都成功
         std::string tables_err;                   // COLD 期失败原因（启动时 `ERR steer_tables: ...`）
-        bool enabled = false;                     // `STEER` 行的 enabled：唯一权威开关（sticky，false 显式清除）
-        unsigned long long request_id = 0;
-        int n_units = 0, loaded_dirs = 0;
-        strata::steer::SteerUnit units[strata::steer::kMaxUnits];   // 按 layer 升序分组（层内保持请求顺序）
-        int unit_base[strata::steer::kLayerMax + 1] = {};           // 该 layer 的 unit 在 units[] 里的起点
-        int unit_count[strata::steer::kLayerMax + 1] = {};          // 该 layer 的 unit 数（0 = 该层不注入）
-        float epsilon[strata::steer::kGroupCount] = {0.0f, 0.0f};
         int hidden = 0, n_streams = 1;
-        std::vector<float> omega, tau;            // [num_layers]；请求给了就覆盖 COLD 固定表
         strata::steer::SteerAuditSlot* audit_dev = nullptr;    // [kAuditRows][kMaxUnits]，COLD 期 cudaMalloc
         strata::steer::SteerAuditSlot* audit_host = nullptr;   // pinned 镜像（路径 B 的 launcher 只写 host）
-        long long audit_rows = 0;                 // 本请求已写的 token 行
-        int audit_tokens = 0;                     // 本请求的容量 = min(audit.max_tokens, kAuditRows)
         float* res_host = nullptr;                // 路径 B launcher 的 host 残差堆叠 [kVerify][hidden]
-        long long injected_layers = 0, failures = 0;
         bool warned_verify = false;
+        /// 请求级热态（T9a）：双缓冲。`stage()` 写满、校验全通过后才 `swap_bind()` 换指针；
+        /// 只复制热态（≈ 4.7 KiB），方向表与审计账本留在冷态、不参与换指针（设计 §4）。
+        struct Bind {
+            bool enabled = false;                 // 唯一权威开关（sticky 与请求级共用）
+            unsigned long long request_id = 0;
+            int n_units = 0, loaded_dirs = 0;
+            strata::steer::SteerUnit units[strata::steer::kMaxUnits];   // 按 layer 升序分组（层内保持请求顺序）
+            int unit_base[strata::steer::kLayerMax + 1] = {};           // 该 layer 的 unit 在 units[] 里的起点
+            int unit_count[strata::steer::kLayerMax + 1] = {};          // 该 layer 的 unit 数（0 = 该层不注入）
+            float epsilon[strata::steer::kGroupCount] = {0.0f, 0.0f};
+            std::vector<float> omega, tau;        // [num_layers]；请求给了就覆盖 COLD 固定表
+            long long audit_rows = 0;             // 本请求已写的 token 行
+            int audit_tokens = 0;                 // 本请求的容量 = min(audit.max_tokens, kAuditRows)
+            long long injected_layers = 0, failures = 0;
+            Provenance provenance = ProvNone;     // 只由检查点写 ProvRequest
+        };
+        Bind binds[2];
+        int bind_active = 0;
+        Bind& cur() { return binds[(size_t) bind_active]; }
+        const Bind& cur() const { return binds[(size_t) bind_active]; }
+        Bind& stage() { return binds[(size_t) (1 - bind_active)]; }
+        void swap_bind() { bind_active = 1 - bind_active; }
     };
     SteerRun steer;
 
     /// 有单元、已加载方向表、且请求开关为 true：注入点唯一的判据（假 → 一条 kernel / 一次拷贝都不发）。
-    bool steer_active() const { return steer.enabled && steer.tables_ok && steer.n_units > 0; }
+    bool steer_active() const { return steer.cur().enabled && steer.tables_ok && steer.cur().n_units > 0; }
+
+#if defined(STRATA_GBIND)
+    /// `GBIND` 的运行闸门（编译闸门之外的第二个开关，见设计 §8）。关闭时本块不存在 → 产物与基线逐字节一致。
+    bool gbind = false;          // `--gbind`
+    int gbind_window_ms = 100;   // 检查点等待上界（`--gbind-window`，夹在 [1, 5000]）
+#endif
 
     // ---- 标定期残差导出（不参与推理语义；只在 `--probe-file` + `--dump-residuals-dir` 时打开）----
     //   每层残差 = `layer()` 写出的 `x`（注入前、prompt 相位），平铺 [layer][token][dim] f32。
@@ -1769,6 +1969,230 @@ struct Engine {
         return true;
     }
 
+    // ---- seal4 T1：opt-in KV dump（env STRATA_KV_DUMP_DIR；默认关闭，未设置时不做任何事、不写文件、行为逐字节不变）----
+    //   捕获所选 QSA attention 层的真实缓存值：Q（fp32 [token][H][HD]，RMS-norm+RoPE 后原值）与 K/V 连续池原值
+    //   （--kv fp16 为 fp16 原始位型，--kv fp32 为 fp32）；只在 prompt chunk（process 的 chunk 路径）累积，
+    //   process() 结束时写到 <dir>/q_layer<L>.bin、k_layer<L>.bin、v_layer<L>.bin 与 engine_meta.json。
+    //   该路径不参与任何计算，仅作 T1 金标准采集；默认（env 未设置）完全不进入（连 host 缓冲都不分配）。
+    std::string kv_dump_dir;
+    std::vector<int> kv_dump_layers;      // 选中的主模型 QSA 层下标（升序）
+    bool kv_dump_on = false;
+    bool kv_dump_prompt = false;          // 仅 process() 的 prompt chunk forward 期间为 true
+    struct KvDumpLayer {
+        int layer = -1;
+        std::vector<float> q;              // [token][H][HD]
+        std::vector<uint16_t> k16, v16;    // [token][HKV][HD] (fp16 原始位型)
+        std::vector<float> k32, v32;       // [token][HKV][HD] (fp32)
+    };
+    std::vector<KvDumpLayer> kv_dump_buf;
+    int kv_dump_chunks = 0;
+
+    /// T1：解析 STRATA_KV_DUMP_DIR / STRATA_KV_DUMP_LAYERS 并校验（仅 opt-in；非法组合 fail-fast）。
+    void kv_dump_init_from_env() {
+        const char* dir = std::getenv("STRATA_KV_DUMP_DIR");
+        if (dir == nullptr || *dir == '\0') return;
+        if (kv_mode != KV_FP16 && kv_mode != KV_FP32) {
+            std::fprintf(stderr, "strata-q36: STRATA_KV_DUMP_DIR supports --kv fp16 or fp32 only (got %s)\n",
+                         kv_name(kv_mode));
+            std::exit(2);
+        }
+        kv_dump_dir = dir;
+        kv_dump_layers.clear();
+        const char* ls = std::getenv("STRATA_KV_DUMP_LAYERS");
+        const std::string spec = (ls != nullptr && *ls != '\0') ? std::string(ls) : std::string("3,15,27,39");
+        size_t i = 0;
+        while (i < spec.size()) {
+            while (i < spec.size() && (spec[i] == ' ' || spec[i] == ',')) ++i;
+            if (i >= spec.size()) break;
+            size_t j = i;
+            while (j < spec.size() && spec[j] != ',') ++j;
+            std::string tokstr = spec.substr(i, j - i);
+            while (!tokstr.empty() && tokstr.back() == ' ') tokstr.pop_back();
+            char* endp = nullptr;
+            const long v = std::strtol(tokstr.c_str(), &endp, 10);
+            if (tokstr.empty() || endp == tokstr.c_str() || *endp != '\0') {
+                std::fprintf(stderr, "strata-q36: STRATA_KV_DUMP_LAYERS: bad layer list (\"%s\")\n", spec.c_str());
+                std::exit(2);
+            }
+            if (std::find(kv_dump_layers.begin(), kv_dump_layers.end(), (int) v) == kv_dump_layers.end())
+                kv_dump_layers.push_back((int) v);
+            i = j + 1;
+        }
+        if (kv_dump_layers.empty()) {
+            std::fprintf(stderr, "strata-q36: STRATA_KV_DUMP_LAYERS: empty layer list\n");
+            std::exit(2);
+        }
+        std::sort(kv_dump_layers.begin(), kv_dump_layers.end());
+        for (int l : kv_dump_layers) {
+            if (l < 0 || l >= (int) m->layers.size() || !m->layers[(size_t) l].attn) {
+                std::fprintf(stderr, "strata-q36: STRATA_KV_DUMP_LAYERS: layer %d is not a full-attention layer of this "
+                                     "model\n", l);
+                std::exit(2);
+            }
+        }
+        kv_dump_buf.clear();
+        kv_dump_buf.resize(kv_dump_layers.size());
+        for (size_t s = 0; s < kv_dump_layers.size(); ++s) kv_dump_buf[s].layer = kv_dump_layers[s];
+        kv_dump_on = true;
+        kv_dump_prompt = false;
+        kv_dump_chunks = 0;
+        std::fprintf(stderr, "strata-q36: KV dump enabled -> %s (layers:", kv_dump_dir.c_str());
+        for (int l : kv_dump_layers) std::fprintf(stderr, " %d", l);
+        std::fprintf(stderr, ")\n");
+    }
+
+    /// T1：清空累积缓冲（新序列 reset 时调用；保留层配置）。
+    void kv_dump_clear() {
+        for (KvDumpLayer& d : kv_dump_buf) {
+            d.q.clear();
+            d.k16.clear();
+            d.v16.clear();
+            d.k32.clear();
+            d.v32.clear();
+        }
+        kv_dump_chunks = 0;
+        kv_dump_prompt = false;
+    }
+
+    /// T1：把 layer() 当次 prompt chunk 的 Q 与 K/V 缓存原值 D2H 到 host 累积缓冲（仅 dump 启用时调用）。
+    void kv_dump_capture(int li, int T, int64_t p0, const float* q_dev, const float* kc_ptr, const float* vc_ptr) {
+        auto it = std::lower_bound(kv_dump_layers.begin(), kv_dump_layers.end(), li);
+        if (it == kv_dump_layers.end() || *it != li) return;
+        const size_t s = (size_t) (it - kv_dump_layers.begin());
+        KvDumpLayer& d = kv_dump_buf[s];
+        const auto& g = m->g;
+        const int H = (int) g.n_head, HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
+        const size_t qn = (size_t) T * (size_t) H * (size_t) HD;
+        const size_t qold = d.q.size();
+        d.q.resize(qold + qn);
+        CK(cudaMemcpyAsync(d.q.data() + qold, q_dev, qn * sizeof(float), cudaMemcpyDeviceToHost, st));
+        const size_t kvn = (size_t) T * (size_t) HKV * (size_t) HD;
+        if (kv_mode == KV_FP16) {
+            const size_t old = d.k16.size();
+            d.k16.resize(old + kvn);
+            d.v16.resize(old + kvn);
+            std::vector<uint16_t> tmp((size_t) T * (size_t) HD);
+            for (int kh = 0; kh < HKV; ++kh) {
+                const __half* kp = (const __half*) kc_ptr + ((size_t) kh * (size_t) ctx + (size_t) p0) * (size_t) HD;
+                const __half* vp = (const __half*) vc_ptr + ((size_t) kh * (size_t) ctx + (size_t) p0) * (size_t) HD;
+                CK(cudaMemcpyAsync(tmp.data(), kp, (size_t) T * (size_t) HD * sizeof(uint16_t), cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+                for (int t = 0; t < T; ++t)
+                    std::memcpy(d.k16.data() + old + ((size_t) t * (size_t) HKV + (size_t) kh) * (size_t) HD,
+                                tmp.data() + (size_t) t * (size_t) HD, (size_t) HD * sizeof(uint16_t));
+                CK(cudaMemcpyAsync(tmp.data(), vp, (size_t) T * (size_t) HD * sizeof(uint16_t), cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+                for (int t = 0; t < T; ++t)
+                    std::memcpy(d.v16.data() + old + ((size_t) t * (size_t) HKV + (size_t) kh) * (size_t) HD,
+                                tmp.data() + (size_t) t * (size_t) HD, (size_t) HD * sizeof(uint16_t));
+            }
+        } else {
+            const size_t old = d.k32.size();
+            d.k32.resize(old + kvn);
+            d.v32.resize(old + kvn);
+            std::vector<float> tmp((size_t) T * (size_t) HD);
+            for (int kh = 0; kh < HKV; ++kh) {
+                const float* kp = kc_ptr + ((size_t) kh * (size_t) ctx + (size_t) p0) * (size_t) HD;
+                const float* vp = vc_ptr + ((size_t) kh * (size_t) ctx + (size_t) p0) * (size_t) HD;
+                CK(cudaMemcpyAsync(tmp.data(), kp, (size_t) T * (size_t) HD * sizeof(float), cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+                for (int t = 0; t < T; ++t)
+                    std::memcpy(d.k32.data() + old + ((size_t) t * (size_t) HKV + (size_t) kh) * (size_t) HD,
+                                tmp.data() + (size_t) t * (size_t) HD, (size_t) HD * sizeof(float));
+                CK(cudaMemcpyAsync(tmp.data(), vp, (size_t) T * (size_t) HD * sizeof(float), cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+                for (int t = 0; t < T; ++t)
+                    std::memcpy(d.v32.data() + old + ((size_t) t * (size_t) HKV + (size_t) kh) * (size_t) HD,
+                                tmp.data() + (size_t) t * (size_t) HD, (size_t) HD * sizeof(float));
+            }
+        }
+    }
+
+    /// T1：prompt 读完（process 结束时）把累积的 Q/K/V 写盘 + engine_meta.json；返回是否成功。
+    bool kv_dump_flush() {
+        if (!kv_dump_on || kv_dump_dir.empty() || kv_dump_buf.empty()) return true;
+        if (kv_dump_buf[0].q.empty()) return true;
+        CK(cudaStreamSynchronize(st));
+        const auto& g = m->g;
+        const int H = (int) g.n_head, HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
+        const size_t tokens = kv_dump_buf[0].q.size() / ((size_t) H * (size_t) HD);
+        for (const KvDumpLayer& d : kv_dump_buf) {
+            const size_t kvsz = kv_mode == KV_FP16 ? d.k16.size() : d.k32.size();
+            if (d.q.size() != tokens * (size_t) H * (size_t) HD || kvsz != tokens * (size_t) HKV * (size_t) HD) {
+                std::fprintf(stderr, "strata-q36: KV dump: layer %d extent mismatch (tokens %zu)\n", d.layer, tokens);
+                return false;
+            }
+        }
+        auto write_bin = [&](const std::string& path, const void* p, size_t bytes) -> bool {
+            FILE* f = std::fopen(path.c_str(), "wb");
+            if (f == nullptr) {
+                std::fprintf(stderr, "strata-q36: KV dump: cannot open %s\n", path.c_str());
+                return false;
+            }
+            const size_t w = std::fwrite(p, 1, bytes, f);
+            std::fclose(f);
+            if (w != bytes) {
+                std::fprintf(stderr, "strata-q36: KV dump: short write %s\n", path.c_str());
+                return false;
+            }
+            return true;
+        };
+        for (const KvDumpLayer& d : kv_dump_buf) {
+            char nm[64];
+            std::snprintf(nm, sizeof nm, "q_layer%d.bin", d.layer);
+            if (!write_bin(kv_dump_dir + "/" + nm, d.q.data(), d.q.size() * sizeof(float))) return false;
+            std::snprintf(nm, sizeof nm, "k_layer%d.bin", d.layer);
+            if (kv_mode == KV_FP16) {
+                if (!write_bin(kv_dump_dir + "/" + nm, d.k16.data(), d.k16.size() * sizeof(uint16_t))) return false;
+                std::snprintf(nm, sizeof nm, "v_layer%d.bin", d.layer);
+                if (!write_bin(kv_dump_dir + "/" + nm, d.v16.data(), d.v16.size() * sizeof(uint16_t))) return false;
+            } else {
+                if (!write_bin(kv_dump_dir + "/" + nm, d.k32.data(), d.k32.size() * sizeof(float))) return false;
+                std::snprintf(nm, sizeof nm, "v_layer%d.bin", d.layer);
+                if (!write_bin(kv_dump_dir + "/" + nm, d.v32.data(), d.v32.size() * sizeof(float))) return false;
+            }
+        }
+        std::string model_esc;
+        for (char c : native_path) {
+            if (c == '\\' || c == '"') model_esc.push_back('\\');
+            model_esc.push_back(c);
+        }
+        const std::string mp = kv_dump_dir + "/engine_meta.json";
+        FILE* f = std::fopen(mp.c_str(), "w");
+        if (f == nullptr) {
+            std::fprintf(stderr, "strata-q36: KV dump: cannot open %s\n", mp.c_str());
+            return false;
+        }
+        std::fprintf(f, "{\n  \"magic\": \"cx-kv-dump\",\n  \"version\": 1,\n  \"model\": \"%s\",\n", model_esc.c_str());
+        std::fprintf(f, "  \"kv_mode\": \"%s\",\n  \"kv_dtype\": \"%s\",\n  \"q_dtype\": \"float32\",\n",
+                     kv_mode == KV_FP16 ? "fp16" : "fp32", kv_mode == KV_FP16 ? "float16" : "float32");
+        std::fprintf(f,
+                     "  \"geometry\": {\"n_head\": %d, \"n_head_kv\": %d, \"head_dim\": %d, \"n_rot\": %d, \"n_layers\": "
+                     "%zu},\n", H, HKV, HD, (int) m->n_rot, m->layers.size());
+        std::fprintf(f,
+                     "  \"tokens\": %zu,\n  \"chunks\": %d,\n  \"q_shape\": [%zu, %d, %d],\n  \"kv_shape\": [%zu, %d, %d],\n",
+                     tokens, kv_dump_chunks, tokens, H, HD, tokens, HKV, HD);
+        std::fprintf(f, "  \"layouts\": {\"q\": \"[token][head][dim]\", \"k\": \"[token][kv_head][dim]\", \"v\": "
+                        "\"[token][kv_head][dim]\"},\n");
+        std::fprintf(f, "  \"layers\": [");
+        for (size_t i2 = 0; i2 < kv_dump_layers.size(); ++i2) std::fprintf(f, "%s%d", i2 ? ", " : "", kv_dump_layers[i2]);
+        std::fprintf(f, "],\n  \"files\": {\n");
+        for (size_t i2 = 0; i2 < kv_dump_buf.size(); ++i2) {
+            const KvDumpLayer& d = kv_dump_buf[i2];
+            const size_t qb = d.q.size() * sizeof(float);
+            const size_t kb = kv_mode == KV_FP16 ? d.k16.size() * sizeof(uint16_t) : d.k32.size() * sizeof(float);
+            std::fprintf(f,
+                         "    \"%d\": {\"q\": \"q_layer%d.bin\", \"q_bytes\": %zu, \"k\": \"k_layer%d.bin\", \"k_bytes\": "
+                         "%zu, \"v\": \"v_layer%d.bin\", \"v_bytes\": %zu}%s\n",
+                         d.layer, d.layer, qb, d.layer, kb, d.layer, kb, i2 + 1 < kv_dump_buf.size() ? "," : "");
+        }
+        std::fprintf(f, "  }\n}\n");
+        std::fclose(f);
+        std::fprintf(stderr, "strata-q36: KV dump: wrote %zu tokens x %zu layer(s) x %d chunks -> %s\n", tokens,
+                     kv_dump_buf.size(), kv_dump_chunks, kv_dump_dir.c_str());
+        return true;
+    }
+
     /// COLD 期一次：读方向表 → 上卡 → 缺省 ω̃ / τ → 固定审计账本与 host 暂存。失败只打印
     /// `ERR steer_tables: ...` 并让注入恒等（服务照常 READY）。
     void steer_load(const std::string& path) {
@@ -1779,6 +2203,15 @@ struct Engine {
         s.hidden = N;
         s.n_streams = 1;   // qwen3.6：单残差流（qwen4 的四流由 q4lite 引擎承担）
         int rc = s.tables.load(path, N, n_layers, strata::steer::kMaxDirs, err);
+        if (rc == strata::steer::kSteerTableErrDirs) {
+            // 旧产物兼容（max_dirs=16）：加载器要求文件声明值 == 期望值，这里按 v1 冻结的 16 槽上界重读一次；
+            // 仍失败则报告第二次的错误（旧产物路径的行为与改造前逐字相同）。
+            std::string legacy_err;
+            rc = s.tables.load(path, N, n_layers, strata::steer::kLegacyMaxDirs, legacy_err);
+            if (rc != strata::steer::kSteerTableOk) {
+                err = legacy_err;
+            }
+        }
         if (rc != strata::steer::kSteerTableOk) {
             s.tables_err = err;
             std::fprintf(stderr, "ERR steer_tables: %s\n", err.c_str());
@@ -1792,9 +2225,9 @@ struct Engine {
             return;
         }
         // 缺省的 ω̃ / τ（§8 的 COLD 固定表）：没有标定产物时 ω̃ ≡ 1（单流）、τ = 0，都是契约允许的取值。
-        s.omega.assign((size_t) n_layers, 1.0f);
-        s.tau.assign((size_t) n_layers, 0.0f);
-        rc = s.tables.upload_omega_tau(s.omega.data(), s.n_streams, s.tau.data(), err);
+        s.cur().omega.assign((size_t) n_layers, 1.0f);
+        s.cur().tau.assign((size_t) n_layers, 0.0f);
+        rc = s.tables.upload_omega_tau(s.cur().omega.data(), s.n_streams, s.cur().tau.data(), err);
         if (rc != strata::steer::kSteerTableOk) {
             s.tables_err = err;
             std::fprintf(stderr, "ERR steer_tables: %s\n", err.c_str());
@@ -1834,12 +2267,16 @@ struct Engine {
 
     /// `STEER` 行绑定（单槽位）：把 units 按 layer 分组进固定槽位；失败返回 false 并给出 `STEER_ERR` 的 code。
     /// `enabled=false` 只写开关并显式清空当前单元（§7.2）。
-    bool steer_bind(const strata::steer::SteerRequest& req, int& code, std::string& err) {
-        SteerRun& s = steer;
+    /// T9a：热态一律写进 `dst`（`GBIND` 用 `steer.stage()`，成功后由调用方换指针）；冷态（方向表 / 审计账本 /
+    /// hidden / n_streams）仍从 `steer` 读。**入口不再先关在线开关**——失败路径对活跃缓冲零改动。
+    bool steer_bind(const strata::steer::SteerRequest& req, int& code, std::string& err, SteerRun::Bind& dst,
+                    Provenance prov = ProvSticky) {
+        SteerRun::Bind& s = dst;
+        (void) prov;   // 由调用方在成功后显式置位（检查点写 ProvRequest，`STEER` 写 ProvSticky）
         code = strata::steer::kSteerOk;
         err.clear();
-        s.enabled = false;   // 任何一条被拒的 `STEER` 都回到恒等（§7.3）；成功路径在最后重新置位
-        if (!s.tables_ok) {
+        s.enabled = false;   // 只清 dst（staging）；活跃缓冲不受影响（失败零污染，INV-B1）
+        if (!steer.tables_ok) {
             code = strata::steer::kSteerErrUnits;
             err = "steer_tables: no direction table loaded (start the engine with --steer-vectors PATH)";
             return false;
@@ -1851,9 +2288,9 @@ struct Engine {
             err = "hidden: " + std::to_string(req.hidden) + " != the engine's n_embd " + std::to_string(N);
             return false;
         }
-        if (req.n_streams != s.n_streams) {
+        if (req.n_streams != steer.n_streams) {
             code = strata::steer::kSteerErrStreams;
-            err = "n_streams: " + std::to_string(req.n_streams) + " != " + std::to_string(s.n_streams) +
+            err = "n_streams: " + std::to_string(req.n_streams) + " != " + std::to_string(steer.n_streams) +
                   " (qwen3.6 has one residual stream)";
             return false;
         }
@@ -1873,7 +2310,7 @@ struct Engine {
             return true;
         }
         std::vector<int> per_layer((size_t) n_layers, 0);
-        bool slot_seen[strata::steer::kMaxDirs] = {};
+        bool slot_seen[strata::steer::kMaxDirs] = {};   // dir_slot ∈ [0,256)：已在上面按 loaded max_dirs 校验过
         int used_slots = 0;
         for (size_t j = 0; j < req.units.size(); ++j) {
             const strata::steer::SteerUnit& u = req.units[j];
@@ -1883,11 +2320,12 @@ struct Engine {
                       std::to_string(strata::steer::kLayerMin) + "," + std::to_string(n_layers) + ")";
                 return false;
             }
-            if (u.dir_slot < 0 || u.dir_slot >= s.tables.max_dirs ||
-                (size_t) u.dir_slot >= s.tables.has_slot.size() || s.tables.has_slot[(size_t) u.dir_slot] == 0) {
+            if (u.dir_slot < 0 || u.dir_slot >= steer.tables.max_dirs ||
+                (size_t) u.dir_slot >= steer.tables.has_slot.size() || steer.tables.has_slot[(size_t) u.dir_slot] == 0) {
                 code = strata::steer::kSteerErrDirSlot;
                 err = "units[" + std::to_string(j) + "].dir_slot: slot " + std::to_string(u.dir_slot) +
-                      " is empty in the loaded direction table";
+                      " is empty in the loaded direction table (loaded max_dirs=" +
+                      std::to_string(steer.tables.max_dirs) + ")";
                 return false;
             }
             if (!slot_seen[u.dir_slot]) {
@@ -1909,19 +2347,24 @@ struct Engine {
         }
         s.n_units = at;
         s.loaded_dirs = used_slots;
+        if (s.omega.size() != (size_t) n_layers || s.tau.size() != (size_t) n_layers) {
+            // 双缓冲后 staging 首次（或层数变化后）使用：先按层数对齐，否则下面的按下标写会越界
+            s.omega.assign((size_t) n_layers, 1.0f);
+            s.tau.assign((size_t) n_layers, 0.0f);
+        }
         std::fill(s.omega.begin(), s.omega.end(), 1.0f);   // 缺省 → COLD 固定表
         std::fill(s.tau.begin(), s.tau.end(), 0.0f);
         if (req.has_omega && req.omega_rows() > 0) {
             const int rows = std::min(req.omega_rows(), n_layers);
-            for (int l = 0; l < rows; ++l) s.omega[(size_t) l] = req.omega_tilde_layer[(size_t) l * s.n_streams];
+            for (int l = 0; l < rows; ++l) s.omega[(size_t) l] = req.omega_tilde_layer[(size_t) l * steer.n_streams];
         }
         if (req.has_tau) {
             const int rows = std::min((int) req.tau_layer.size(), n_layers);
             for (int l = 0; l < rows; ++l) s.tau[(size_t) l] = req.tau_layer[(size_t) l];
         }
         s.audit_tokens = req.audit.enabled ? std::min(req.audit.max_tokens, SteerRun::kAuditRows) : 0;
-        if (s.audit_tokens > 0 && s.audit_dev != nullptr) {
-            cudaMemsetAsync(s.audit_dev, 0,
+        if (s.audit_tokens > 0 && steer.audit_dev != nullptr) {
+            cudaMemsetAsync(steer.audit_dev, 0,
                             (size_t) s.audit_tokens * (size_t) strata::steer::kMaxUnits *
                                 sizeof(strata::steer::SteerAuditSlot),
                             st);
@@ -1933,12 +2376,12 @@ struct Engine {
 
     /// 一个请求开始：审计账本从 0 行起（绑定的 request_id / 单元保持不变）。
     void steer_begin() {
-        SteerRun& s = steer;
+        SteerRun::Bind& s = steer.cur();
         s.audit_rows = 0;
         s.injected_layers = 0;
         s.failures = 0;
-        if (s.audit_tokens > 0 && s.audit_dev != nullptr) {
-            cudaMemsetAsync(s.audit_dev, 0,
+        if (s.audit_tokens > 0 && steer.audit_dev != nullptr) {
+            cudaMemsetAsync(steer.audit_dev, 0,
                             (size_t) s.audit_tokens * (size_t) strata::steer::kMaxUnits *
                                 sizeof(strata::steer::SteerAuditSlot),
                             st);
@@ -1950,69 +2393,71 @@ struct Engine {
     /// 落到 pinned 暂存、调用 launcher、再写回；随后按 `wn` 重算本层给出的下一层输入 `hout`，让注入当层生效
     /// （否则下一层的输入是注入前的 rms，注入会晚一层才起作用）。
     void steer_inject(int layer, int T, const float* wn, float* hout) {
-        SteerRun& s = steer;
-        if (!s.enabled || !s.tables_ok || T <= 0) return;
+        SteerRun::Bind& b = steer.cur();
+        if (!b.enabled || !steer.tables_ok || T <= 0) return;
         if (layer < strata::steer::kLayerMin || layer > strata::steer::kLayerMax) return;
-        const int n = s.unit_count[layer];
+        const int n = b.unit_count[layer];
         if (n <= 0) return;
         const int N = (int) m->g.n_embd;
-        if (s.hidden != N || s.n_streams != 1 || T > kVerify) {
-            ++s.failures;
+        if (steer.hidden != N || steer.n_streams != 1 || T > kVerify) {
+            ++b.failures;
             return;
         }
         const size_t nb = (size_t) T * (size_t) N * sizeof(float);
-        if (cudaMemcpyAsync(s.res_host, x, nb, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        if (cudaMemcpyAsync(steer.res_host, x, nb, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
             cudaStreamSynchronize(st) != cudaSuccess) {
-            ++s.failures;
+            ++b.failures;
             return;
         }
-        const long long row = s.audit_rows;
+        const long long row = b.audit_rows;
         strata::steer::SteerAuditSlot* audit = nullptr;
         long long audit_cap = 0;
-        if (s.audit_tokens > 0 && s.audit_dev != nullptr && s.audit_host != nullptr && row + T <= s.audit_tokens) {
+        if (b.audit_tokens > 0 && steer.audit_dev != nullptr && steer.audit_host != nullptr &&
+            row + T <= b.audit_tokens) {
             // 列偏移 = 该 layer 的 unit 在请求级 flat 数组里的起点；行 = 本次 forward 的 token 行
-            audit = s.audit_host + (size_t) row * (size_t) strata::steer::kMaxUnits + (size_t) s.unit_base[layer];
-            audit_cap = s.audit_tokens - row;
+            audit = steer.audit_host + (size_t) row * (size_t) strata::steer::kMaxUnits + (size_t) b.unit_base[layer];
+            audit_cap = b.audit_tokens - row;
         }
-        const float eps[strata::steer::kGroupCount] = {s.epsilon[0], s.epsilon[1]};
+        const float eps[strata::steer::kGroupCount] = {b.epsilon[0], b.epsilon[1]};
         std::string err;
+        int dir_stride = 0;
+        const float* dir_table = steer.tables.layer_dirs_host(layer, dir_stride);  // 仅活跃层常驻；非活跃层走共享零表
         const int rc = strata::steer::steer_apply_layer_launch_pathb(
-            s.res_host, T, s.n_streams, N, s.units + s.unit_base[layer], n,
-            s.tables.dirs.data() + (size_t) layer * (size_t) N,   // 逐层切片；行距 = num_layers*hidden（§13.3）
-            s.tables.device_dir_stride(), s.tables.assistant_axis(layer), s.omega.data() + (size_t) layer,
-            s.tau[(size_t) layer], eps, audit, audit_cap, nullptr, err, nullptr);
+            steer.res_host, T, steer.n_streams, N, b.units + b.unit_base[layer], n,
+            dir_table, dir_stride, steer.tables.assistant_axis(layer), b.omega.data() + (size_t) layer,
+            b.tau[(size_t) layer], eps, audit, audit_cap, nullptr, err, nullptr);
         if (rc != 0) {
-            ++s.failures;
-            if (s.failures <= 4) std::fprintf(stderr, "ERR steer_apply: layer %d: %s\n", layer, err.c_str());
+            ++b.failures;
+            if (b.failures <= 4) std::fprintf(stderr, "ERR steer_apply: layer %d: %s\n", layer, err.c_str());
             return;
         }
-        if (cudaMemcpyAsync(x, s.res_host, nb, cudaMemcpyHostToDevice, st) != cudaSuccess) {
-            ++s.failures;
+        if (cudaMemcpyAsync(x, steer.res_host, nb, cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            ++b.failures;
             return;
         }
         k_rms<<<T, kThreads, 0, st>>>(x, wn, hout, N, m->eps);   // h' = rms(x')·w_norm：下一层读到的就是注入后的残差
         if (audit != nullptr) {   // 审计：pinned 镜像 → COLD 期 cudaMalloc 的账本（每 unit 每 token 8B）
-            cudaMemcpyAsync(s.audit_dev + (size_t) row * (size_t) strata::steer::kMaxUnits +
-                                (size_t) s.unit_base[layer],
+            cudaMemcpyAsync(steer.audit_dev + (size_t) row * (size_t) strata::steer::kMaxUnits +
+                                (size_t) b.unit_base[layer],
                             audit, (size_t) n * sizeof(strata::steer::SteerAuditSlot), cudaMemcpyHostToDevice, st);
         }
-        ++s.injected_layers;
+        ++b.injected_layers;
     }
 
     /// `INFO steer_audit {...}`（DONE 之前一行）：§6 的五个计数 + `p_pre` 样本数 + 两条恒等式。
     /// 未启用时不打印 —— 恒等轮的 stdout 与未改造引擎逐 byte 相同。
     void steer_audit_line() {
-        SteerRun& s = steer;
-        if (!s.enabled) return;
+        const SteerRun::Bind& b = steer.cur();
+        if (!b.enabled) return;
         strata::steer::SteerAuditSummary sum;
         bool have = false;
-        if (s.audit_tokens > 0 && s.audit_dev != nullptr && s.audit_host != nullptr) {
-            const size_t bytes = (size_t) s.audit_tokens * (size_t) strata::steer::kMaxUnits *
+        if (b.audit_tokens > 0 && steer.audit_dev != nullptr && steer.audit_host != nullptr) {
+            const size_t bytes = (size_t) b.audit_tokens * (size_t) strata::steer::kMaxUnits *
                                  sizeof(strata::steer::SteerAuditSlot);
-            if (cudaMemcpyAsync(s.audit_host, s.audit_dev, bytes, cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+            if (cudaMemcpyAsync(steer.audit_host, steer.audit_dev, bytes, cudaMemcpyDeviceToHost, st) == cudaSuccess &&
                 cudaStreamSynchronize(st) == cudaSuccess) {
-                sum = strata::steer::aggregate_audit(s.units, s.n_units, s.audit_host, s.audit_rows,
-                                                     strata::steer::kMaxUnits, s.audit_tokens);
+                sum = strata::steer::aggregate_audit(b.units, b.n_units, steer.audit_host, b.audit_rows,
+                                                     strata::steer::kMaxUnits, b.audit_tokens);
                 have = true;
             }
         }
@@ -2024,10 +2469,10 @@ struct Engine {
                     "\"clamp_hit_pos\":%lld,\"clamp_hit_both\":%lld,\"clamp_hit_sat\":%lld,"
                     "\"clamp_hit_pos_upper\":%lld,\"audit_truncated\":%s,\"audit_overflow_tokens\":%lld,"
                     "\"identity_ok\":%s,\"message\":\"%s\",\"inject_failures\":%lld}\n",
-                    (unsigned long long) s.request_id, s.n_units, s.loaded_dirs, s.injected_layers, s.audit_rows,
+                    (unsigned long long) b.request_id, b.n_units, b.loaded_dirs, b.injected_layers, b.audit_rows,
                     sum.samples, sum.clamp_hit_neg, sum.clamp_hit_pos, sum.clamp_hit_both, sum.clamp_hit_sat,
                     sum.clamp_hit_pos_upper, sum.audit_truncated ? "true" : "false", sum.audit_overflow_tokens,
-                    sum.identity_ok ? "true" : "false", msg.c_str(), s.failures);
+                    sum.identity_ok ? "true" : "false", msg.c_str(), b.failures);
         std::fflush(stdout);
     }
 
@@ -2102,6 +2547,8 @@ struct Engine {
     struct Sess {
         std::vector<float*> conv, S, kc, vc;
         std::vector<float*> ksc, vsc;       // --kv int8 / fp4: the K / V scales, per layer (null otherwise)
+        std::vector<uint8_t*> kseal, vseal; // --kv seal4_*: per layer K / V pools (page arena or block pool)
+        std::vector<__half*> kraw, vraw;    // --kv seal4_q4: per layer FP16 raw ring (sink + recent-window slots)
         float* hlast = nullptr;
         int64_t pos = 0;
         int32_t rdelta = 0;                 // rotary offset of the text after the last picture (see k_attn_prep)
@@ -2252,6 +2699,343 @@ struct Engine {
         return (float*) dalloc_t<char>((size_t) n_head_kv * ctx * b);
     }
 
+    // ---- seal4 (T4): pools, device scratch, page / block encode and decode into the FP16 attention scratch --------
+    /// seal4: raw device allocation (the pools are never read before their page / block / raw slot is written).
+    void* seal4_alloc(size_t bytes) const {
+        if (bytes == 0) return nullptr;
+        void* p = nullptr;
+        CK(cudaMalloc(&p, bytes));
+        return p;
+    }
+    /// seal4: push the pool pointers of one attention layer (K and V): lossless page arenas, or q4 block pools +
+    /// FP16 raw rings.
+    void seal4_alloc_attn(Sess& ss) const {
+        const auto& g = m->g;
+        if (kv_mode == KV_SEAL4_LOSSLESS) {
+            const size_t pb = seal4_lossless_pool_bytes_part((size_t) ctx);
+            ss.kseal.push_back((uint8_t*) seal4_alloc(pb));
+            ss.vseal.push_back((uint8_t*) seal4_alloc(pb));
+            ss.kraw.push_back(nullptr);
+            ss.vraw.push_back(nullptr);
+        } else {
+            const Seal4Cfg c = seal4_cfg();
+            const size_t pb = seal4_q4_pool_bytes_part((size_t) ctx, (size_t) g.n_head_kv, (size_t) g.head_dim, c);
+            ss.kseal.push_back((uint8_t*) seal4_alloc(pb));
+            ss.vseal.push_back((uint8_t*) seal4_alloc(pb));
+            const size_t rb = (size_t) (c.sink + c.block + c.delta) * g.n_head_kv * g.head_dim * 2u;
+            ss.kraw.push_back((__half*) seal4_alloc(rb));
+            ss.vraw.push_back((__half*) seal4_alloc(rb));
+        }
+    }
+    /// seal4: shared scratch, per-layer page state, and (q4) codebook + T3 workspaces.
+    void seal4_init() {
+        if (!seal4_mode()) return;
+        const auto& g = m->g;
+        const int HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
+        const size_t n_state = m->layers.size() + (m->has_mtp ? 1 : 0);
+        const size_t n_pages = (size_t) ((ctx + 15) / 16);
+        s4st.assign(n_state, Seal4State());
+        for (Seal4State& s : s4st)
+            for (int part = 0; part < 2; ++part) {
+                s.page_off[part].assign(n_pages, 0xFFFFFFFFu);
+                s.page_len[part].assign(n_pages, 0u);
+            }
+        if (kv_mode == KV_SEAL4_LOSSLESS) {
+            CK(cudaMalloc(&s4_values, (size_t) K::KV_SEAL4_N_VALUES * sizeof(uint16_t)));
+            CK(cudaMalloc(&s4_dec16, (size_t) K::KV_SEAL4_N_VALUES * sizeof(uint16_t)));
+            CK(cudaMalloc(&s4_enc, (size_t) K::KV_SEAL4_MAX_PAGE_BYTES));
+            CK(cudaMalloc(&s4_total, sizeof(uint32_t)));
+            CK(cudaMalloc(&s4_consumed, sizeof(uint32_t)));
+            CK(cudaMalloc(&s4_enc_status, sizeof(int)));
+            CK(cudaMalloc(&s4_dec_status, 2u * n_pages * sizeof(int)));
+        } else {
+            const char* env = std::getenv("STRATA_SEAL4_TABLE");
+            const std::string table_path = (env != nullptr && *env != '\0')
+                                               ? std::string(env)
+                                               : std::string("build/seal4/cptc_L10_b4_table.bin");
+            s4_table_h.assign((size_t) K::KV_SEAL4_TR_TABLE_SIZE, 0.0f);
+            const K::kv_seal4_tr_status ls = K::kv_seal4_tr_load_table_file(table_path.c_str(), s4_table_h.data());
+            if (ls != K::kv_seal4_tr_status::ok) {
+                std::fprintf(stderr,
+                             "strata-q36: seal4_q4: cannot load the fixed CPTC codebook %s (%s; set STRATA_SEAL4_TABLE; "
+                             "expected build/seal4/cptc_L10_b4_table.bin sha256 faba490a...094720)\n",
+                             table_path.c_str(), ls == K::kv_seal4_tr_status::io_error ? "io_error" : "invalid table");
+                std::exit(2);
+            }
+            CK(cudaMalloc(&s4_table_d, (size_t) K::KV_SEAL4_TR_TABLE_SIZE * sizeof(float)));
+            if (K::kv_seal4_tr_upload_table(s4_table_h.data(), s4_table_d, st) != K::kv_seal4_tr_status::ok) {
+                std::fprintf(stderr, "strata-q36: seal4_q4: codebook upload failed\n");
+                std::exit(1);
+            }
+            CK(cudaMalloc(&s4_blk_raw, (size_t) seal4_block * HKV * HD * sizeof(uint16_t)));
+            CK(cudaMalloc(&s4_blk_dec, (size_t) seal4_block * HKV * HD * sizeof(uint16_t)));
+            const size_t enc_bytes = K::kv_seal4_tr_encode_workspace_bytes(seal4_block, HKV, HD);
+            const size_t dec_bytes = K::kv_seal4_tr_decode_workspace_bytes(seal4_block, HKV, HD);
+            if (enc_bytes == 0 || dec_bytes == 0) {
+                std::fprintf(stderr, "strata-q36: seal4_q4: bad block geometry (block %d, HKV %d, HD %d)\n", seal4_block,
+                             HKV, HD);
+                std::exit(2);
+            }
+            CK(cudaMalloc(&s4_enc_ws, enc_bytes));
+            CK(cudaMalloc(&s4_dec_ws, dec_bytes));
+            if (K::kv_seal4_tr_encode_workspace_init(&s4_enc_ws_desc, s4_enc_ws, enc_bytes, seal4_block, HKV, HD) !=
+                    K::kv_seal4_tr_status::ok ||
+                K::kv_seal4_tr_decode_workspace_init(&s4_dec_ws_desc, s4_dec_ws, dec_bytes, seal4_block, HKV, HD) !=
+                    K::kv_seal4_tr_status::ok) {
+                std::fprintf(stderr, "strata-q36: seal4_q4: T3 workspace init failed\n");
+                std::exit(1);
+            }
+            CK(cudaStreamSynchronize(st));
+            std::fprintf(stderr, "strata-q36: seal4_q4: CPTC codebook loaded from %s (1024 fp32 levels, fixed / model-independent)\n",
+                         table_path.c_str());
+        }
+    }
+    /// seal4: a new sequence forgets every page offset / cursor and encoded-block count (pools are overwritten as
+    /// tokens arrive; only pages / blocks / raw slots written in this sequence are ever read).
+    void seal4_reset_state() {
+        if (!seal4_mode()) return;
+        for (Seal4State& s : s4st) {
+            for (int part = 0; part < 2; ++part) {
+                std::fill(s.page_off[part].begin(), s.page_off[part].end(), 0xFFFFFFFFu);
+                std::fill(s.page_len[part].begin(), s.page_len[part].end(), 0u);
+                s.cursor[part] = 0;
+                s.q4_encoded[part] = 0;
+            }
+        }
+    }
+    /// seal4_lossless write: encode the cells this write added into their pages (RAW while partial, compressed or
+    /// RAW once full) and pack them into the layer's per-part arena. Called after k_attn_prep_h wrote the chunk's
+    /// new FP16 rows into k16 / v16 (layout [kvh][ctx][pos][HD]). Correct-first: one page encode at a time, synced.
+    void seal4_lossless_encode_chunk(size_t li, int64_t p0, int T) {
+        const auto& g = m->g;
+        const int HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
+        const int n_pages = (ctx + 15) / 16;
+        const int64_t p1 = p0 + T;
+        Seal4State& stt = s4st[li];
+        const size_t cap = seal4_lossless_pool_bytes_part((size_t) ctx);
+        for (int part = 0; part < 2; ++part) {
+            uint8_t* arena = part == 0 ? kseal[li] : vseal[li];
+            const uint16_t* scratch = part == 0 ? (const uint16_t*) k16 : (const uint16_t*) v16;
+            for (int64_t pb = p0 / 16; pb * 16 < p1; ++pb) {
+                if (pb < 0 || pb >= n_pages) {
+                    std::fprintf(stderr, "strata-q36: seal4_lossless: page %lld out of range (ctx %d)\n", (long long) pb,
+                                 ctx);
+                    std::exit(1);
+                }
+                const int64_t page_start = pb * 16;
+                const int old_cells = (int) std::max<int64_t>(0, std::min<int64_t>(16, p0 - page_start));
+                const int new_cells = (int) std::min<int64_t>(16 - old_cells, p1 - (page_start + old_cells));
+                if (new_cells <= 0) continue;
+                const int total_cells = old_cells + new_cells;
+                const uint32_t prev_off = stt.page_off[part][(size_t) pb];
+                const uint8_t* old_page = nullptr;
+                if (old_cells > 0) {
+                    if (prev_off == 0xFFFFFFFFu) {
+                        std::fprintf(stderr,
+                                     "strata-q36: seal4_lossless: partial page %lld missing (layer %zu part %d)\n",
+                                     (long long) pb, li, part);
+                        std::exit(1);
+                    }
+                    old_page = arena + prev_off;
+                }
+                k_seal4_lossless_assemble<<<1, kThreads, 0, st>>>(old_page, old_cells, scratch, ctx, (int) page_start,
+                                                                  total_cells, HKV, HD, s4_values);
+                const K::kv_seal4_status es = K::kv_seal4_encode_page_async_cuda(
+                    s4_values, (uint16_t) li, (uint8_t) part, (uint32_t) page_start, (uint16_t) total_cells, false,
+                    s4_enc, (size_t) K::KV_SEAL4_MAX_PAGE_BYTES, s4_total, s4_enc_status, st);
+                if (es != K::kv_seal4_status::ok) {
+                    std::fprintf(stderr, "strata-q36: seal4_lossless: encode launch failed (%s)\n",
+                                 K::kv_seal4_status_name(es));
+                    std::exit(1);
+                }
+                CK(cudaStreamSynchronize(st));
+                uint32_t written = 0;
+                int status = -1;
+                CK(cudaMemcpy(&written, s4_total, 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(&status, s4_enc_status, 4, cudaMemcpyDeviceToHost));
+                if (status != 0) {
+                    std::fprintf(stderr,
+                                 "strata-q36: seal4_lossless: encode failed (%s) layer %zu part %d page %lld\n",
+                                 K::kv_seal4_status_name((K::kv_seal4_status) status), li, part, (long long) pb);
+                    std::exit(1);
+                }
+                const uint32_t off = old_cells > 0 ? prev_off : (uint32_t) stt.cursor[part];
+                if ((size_t) off + written > cap) {
+                    std::fprintf(stderr,
+                                 "strata-q36: seal4_lossless: page arena overflow (layer %zu part %d: %zu + %u > %zu B)\n",
+                                 li, part, (size_t) off, written, cap);
+                    std::exit(1);
+                }
+                CK(cudaMemcpyAsync(arena + off, s4_enc, written, cudaMemcpyDeviceToDevice, st));
+                stt.page_off[part][(size_t) pb] = off;
+                stt.page_len[part][(size_t) pb] = written;
+                stt.cursor[part] = (size_t) off + written;
+            }
+        }
+    }
+    /// seal4_lossless read: decode every page covering the cells [0, npos) from the page arena into the shared FP16
+    /// attention scratch [kvh][ctx][pos][HD] (k16 / v16), converting BF16 -> FP16; one sync per layer.
+    void seal4_lossless_build_f16(size_t li, int64_t npos) {
+        const auto& g = m->g;
+        const int HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
+        const int n_pages = (ctx + 15) / 16;
+        const int n_use = (int) ((npos + 15) / 16);
+        Seal4State& stt = s4st[li];
+        for (int part = 0; part < 2; ++part) {
+            const uint8_t* arena = part == 0 ? kseal[li] : vseal[li];
+            uint16_t* dst = part == 0 ? (uint16_t*) k16 : (uint16_t*) v16;
+            for (int pb = 0; pb < n_use; ++pb) {
+                if (pb >= n_pages || stt.page_off[part][(size_t) pb] == 0xFFFFFFFFu) {
+                    std::fprintf(stderr, "strata-q36: seal4_lossless: page %d missing (layer %zu part %d)\n", pb, li,
+                                 part);
+                    std::exit(1);
+                }
+                const int cells = (int) std::min<int64_t>(16, npos - (int64_t) pb * 16);
+                const uint8_t* page = arena + stt.page_off[part][(size_t) pb];
+                const size_t avail = stt.page_len[part][(size_t) pb];
+                const K::kv_seal4_status ds = K::kv_seal4_decode_page_async_cuda(
+                    page, avail, s4_dec16, (size_t) K::KV_SEAL4_N_VALUES, s4_consumed,
+                    s4_dec_status + (size_t) part * (size_t) n_pages + (size_t) pb, st);
+                if (ds != K::kv_seal4_status::ok) {
+                    std::fprintf(stderr,
+                                 "strata-q36: seal4_lossless: decode launch failed (%s) layer %zu part %d page %d\n",
+                                 K::kv_seal4_status_name(ds), li, part, pb);
+                    std::exit(1);
+                }
+                k_seal4_lossless_scatter<<<1, kThreads, 0, st>>>(s4_dec16, cells, ctx, pb * 16, HKV, HD, dst);
+            }
+        }
+        CK(cudaStreamSynchronize(st));
+        std::vector<int> hstat(2u * (size_t) n_pages);
+        CK(cudaMemcpy(hstat.data(), s4_dec_status, hstat.size() * sizeof(int), cudaMemcpyDeviceToHost));
+        for (int part = 0; part < 2; ++part)
+            for (int pb = 0; pb < n_use; ++pb) {
+                const int s = hstat[(size_t) part * (size_t) n_pages + (size_t) pb];
+                if (s != 0) {
+                    std::fprintf(stderr, "strata-q36: seal4_lossless: decode failed (%s) layer %zu part %d page %d\n",
+                                 K::kv_seal4_status_name((K::kv_seal4_status) s), li, part, pb);
+                    std::exit(1);
+                }
+            }
+    }
+    /// seal4_q4: encode every sealed block j < k_target not in the pool yet. Block j covers tokens [P + jB,
+    /// P + (j+1)B); its FP16 originals are still in the raw ring (the caller never writes a slot before the block
+    /// that held it is sealed). Block slot: header 16 B | block mean fp16 [HKV][HD] | per-token scale fp16 [B][HKV]
+    /// | codes [B][HKV][HD/2] (= 34320 B at B=128, HKV=2, HD=256).
+    void seal4_q4_seal_blocks(size_t li, int64_t k_target) {
+        if (k_target <= 0) return;
+        const auto& g = m->g;
+        const int HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
+        const int P = seal4_sink, B = seal4_block, delta = seal4_delta, R = B + delta;
+        const int64_t max_blocks = seal4_q4_max_blocks((size_t) ctx, seal4_cfg());
+        if (k_target > max_blocks) k_target = max_blocks;
+        const size_t block_bytes = seal4_q4_block_bytes(B, (size_t) HKV, (size_t) HD);
+        const size_t mean_bytes = (size_t) HKV * HD * 2u;
+        const size_t scale_bytes = (size_t) B * HKV * 2u;
+        Seal4State& stt = s4st[li];
+        for (int part = 0; part < 2; ++part) {
+            uint8_t* pool = part == 0 ? kseal[li] : vseal[li];
+            const uint16_t* raw = part == 0 ? (const uint16_t*) kraw[li] : (const uint16_t*) vraw[li];
+            for (int64_t j = stt.q4_encoded[part]; j < k_target; ++j) {
+                const int64_t tok_start = (int64_t) P + j * B;
+                uint8_t* slot = pool + (size_t) j * block_bytes;
+                K::kv_seal4_tr_block_header h{};
+                h.magic = K::KV_SEAL4_TR_MAGIC;
+                h.version = K::KV_SEAL4_TR_VERSION;
+                h.flags = part == 0 ? 0u : (uint8_t) K::KV_SEAL4_TR_FLAG_KV;
+                h.layer = (uint16_t) li;
+                h.block_idx = (uint32_t) j;
+                h.token_start = (uint32_t) tok_start;
+                h.n_tokens = (uint16_t) B;
+                uint8_t hb[16];
+                if (K::kv_seal4_tr_pack_header(&h, hb) != K::kv_seal4_tr_status::ok) {
+                    std::fprintf(stderr, "strata-q36: seal4_q4: block header pack failed (layer %zu block %lld)\n", li,
+                                 (long long) j);
+                    std::exit(1);
+                }
+                k_seal4_q4_gather_block<<<B, kThreads, 0, st>>>(raw, s4_blk_raw, (int) tok_start, P, R, HKV, HD);
+                CK(cudaMemcpyAsync(slot, hb, 16, cudaMemcpyHostToDevice, st));
+                uint8_t* slot_mean = slot + 16;
+                uint8_t* slot_scale = slot_mean + mean_bytes;
+                uint8_t* slot_codes = slot_scale + scale_bytes;
+                const K::kv_seal4_tr_status ts = K::kv_seal4_tr_encode_block_cuda(
+                    s4_blk_raw, B, HKV, HD, s4_table_d, slot_codes, (uint16_t*) slot_scale, (uint16_t*) slot_mean,
+                    &s4_enc_ws_desc, st);
+                if (ts != K::kv_seal4_tr_status::ok) {
+                    std::fprintf(stderr, "strata-q36: seal4_q4: block encode failed (%d) layer %zu part %d block %lld\n",
+                                 (int) ts, li, part, (long long) j);
+                    std::exit(1);
+                }
+            }
+            stt.q4_encoded[part] = std::max(stt.q4_encoded[part], k_target);
+        }
+    }
+    /// seal4_q4 write: commit this chunk's new FP16 rows (in k16 / v16 at [kvh][ctx][pos][HD]) into the raw ring
+    /// and seal every eligible block. Tokens are written in segments that stop at the next seal threshold: writing
+    /// token p overwrites the raw slot of token p - (B + delta), which is safe exactly when that token's block is
+    /// sealed before p is written.
+    void seal4_q4_write_chunk(size_t li, int64_t p0, int T) {
+        const int HKV = (int) m->g.n_head_kv, HD = (int) m->g.head_dim;
+        const int P = seal4_sink, B = seal4_block, delta = seal4_delta, R = B + delta;
+        const int64_t pend = p0 + T;
+        int64_t p = p0;
+        while (p < pend) {
+            const int64_t k_cur = K::kv_seal4_tr_sealed_block_count(p, P, B, delta);
+            seal4_q4_seal_blocks(li, k_cur);
+            const int64_t t_next = (int64_t) P + (k_cur + 1) * B + delta;
+            const int64_t p_end = std::min<int64_t>(pend, std::max<int64_t>(t_next, p + 1));
+            const int n = (int) (p_end - p);
+            k_seal4_q4_copy_chunk<<<n, kThreads, 0, st>>>((const uint16_t*) k16, (const uint16_t*) v16,
+                                                         (uint16_t*) kraw[li], (uint16_t*) vraw[li], p, n, P, R, ctx,
+                                                         HKV, HD);
+            p = p_end;
+        }
+        seal4_q4_seal_blocks(li, K::kv_seal4_tr_sealed_block_count(pend, P, B, delta));
+    }
+    /// seal4_q4 read: build the FP16 attention scratch [kvh][ctx][pos][HD] for cells [0, npos): raw cells gathered
+    /// from the ring (sink + unsealed tail), sealed blocks decoded from the pool (T3 decode -> scatter).
+    void seal4_q4_build_f16(size_t li, int64_t npos) {
+        const auto& g = m->g;
+        const int HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
+        const int P = seal4_sink, B = seal4_block, delta = seal4_delta, R = B + delta;
+        const int64_t k = K::kv_seal4_tr_sealed_block_count(npos, P, B, delta);
+        const int64_t b_seal_end = k > 0 ? (int64_t) P + k * B : std::min<int64_t>(P, npos);
+        const size_t block_bytes = seal4_q4_block_bytes(B, (size_t) HKV, (size_t) HD);
+        const size_t mean_bytes = (size_t) HKV * HD * 2u;
+        const size_t scale_bytes = (size_t) B * HKV * 2u;
+        for (int part = 0; part < 2; ++part) {
+            uint16_t* dst = part == 0 ? (uint16_t*) k16 : (uint16_t*) v16;
+            const uint16_t* raw = part == 0 ? (const uint16_t*) kraw[li] : (const uint16_t*) vraw[li];
+            k_seal4_q4_gather_raw<<<(unsigned) npos, kThreads, 0, st>>>(raw, dst, (int) npos, P, R, (int) b_seal_end,
+
+                                                                         ctx, HKV, HD);
+            const uint8_t* pool = part == 0 ? kseal[li] : vseal[li];
+            for (int64_t j = 0; j < k; ++j) {
+                const uint8_t* slot = pool + (size_t) j * block_bytes;
+                const uint8_t* mean_p = slot + 16;
+                const uint8_t* scale_p = mean_p + mean_bytes;
+                const uint8_t* codes_p = scale_p + scale_bytes;
+                const K::kv_seal4_tr_status ts = K::kv_seal4_tr_decode_block_cuda(
+                    codes_p, (const uint16_t*) scale_p, (const uint16_t*) mean_p, B, HKV, HD, s4_table_d, s4_blk_dec,
+                    &s4_dec_ws_desc, st);
+                if (ts != K::kv_seal4_tr_status::ok) {
+                    std::fprintf(stderr, "strata-q36: seal4_q4: block decode failed (%d) layer %zu part %d block %lld\n",
+                                 (int) ts, li, part, (long long) j);
+                    std::exit(1);
+                }
+                k_seal4_q4_scatter<<<B, kThreads, 0, st>>>(s4_blk_dec, dst, (int) (P + j * B), B, ctx, HKV, HD);
+            }
+        }
+    }
+    void seal4_write_chunk(size_t li, int64_t p0, int T) {
+        if (kv_mode == KV_SEAL4_LOSSLESS) seal4_lossless_encode_chunk(li, p0, T);
+        else seal4_q4_write_chunk(li, p0, T);
+    }
+    void seal4_build_f16(size_t li, int64_t npos) {
+        if (kv_mode == KV_SEAL4_LOSSLESS) seal4_lossless_build_f16(li, npos);
+        else seal4_q4_build_f16(li, npos);
+    }
+
     void alloc_session(Sess& ss) const {
         const auto& g = m->g;
         const size_t C = (size_t) g.ssm_conv_channels;
@@ -2260,10 +3044,20 @@ struct Engine {
             if (L.attn) {
                 ss.conv.push_back(nullptr);
                 ss.S.push_back(nullptr);
-                ss.kc.push_back(kv_alloc(kvn, (size_t) g.head_dim));
-                ss.vc.push_back(kv_alloc(kvn, (size_t) g.head_dim));
-                ss.ksc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
-                ss.vsc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
+                if (seal4_mode()) {
+                    ss.kc.push_back(nullptr);
+                    ss.vc.push_back(nullptr);
+                    ss.ksc.push_back(nullptr);
+                    ss.vsc.push_back(nullptr);
+                    seal4_alloc_attn(ss);
+                } else {
+                    ss.kc.push_back(kv_alloc(kvn, (size_t) g.head_dim));
+                    ss.vc.push_back(kv_alloc(kvn, (size_t) g.head_dim));
+                    ss.ksc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
+                    ss.vsc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
+                    ss.kseal.push_back(nullptr); ss.vseal.push_back(nullptr);
+                    ss.kraw.push_back(nullptr); ss.vraw.push_back(nullptr);
+                }
             } else {
                 ss.conv.push_back(dalloc(C * (g.ssm_d_conv - 1)));
                 ss.S.push_back(dalloc((size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size));
@@ -2271,15 +3065,27 @@ struct Engine {
                 ss.vc.push_back(nullptr);
                 ss.ksc.push_back(nullptr);
                 ss.vsc.push_back(nullptr);
+                ss.kseal.push_back(nullptr); ss.vseal.push_back(nullptr);
+                ss.kraw.push_back(nullptr); ss.vraw.push_back(nullptr);
             }
         }
         if (m->has_mtp) {   // the MTP block's own K / V (an attention layer at index n_layers)
             ss.conv.push_back(nullptr);
             ss.S.push_back(nullptr);
-            ss.kc.push_back(kv_alloc(kvn, (size_t) g.head_dim));
-            ss.vc.push_back(kv_alloc(kvn, (size_t) g.head_dim));
-            ss.ksc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
-            ss.vsc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
+            if (seal4_mode()) {
+                ss.kc.push_back(nullptr);
+                ss.vc.push_back(nullptr);
+                ss.ksc.push_back(nullptr);
+                ss.vsc.push_back(nullptr);
+                seal4_alloc_attn(ss);
+            } else {
+                ss.kc.push_back(kv_alloc(kvn, (size_t) g.head_dim));
+                ss.vc.push_back(kv_alloc(kvn, (size_t) g.head_dim));
+                ss.ksc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
+                ss.vsc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
+                ss.kseal.push_back(nullptr); ss.vseal.push_back(nullptr);
+                ss.kraw.push_back(nullptr); ss.vraw.push_back(nullptr);
+            }
         }
         ss.hlast = dalloc((size_t) g.n_embd);
     }
@@ -2295,6 +3101,7 @@ struct Engine {
         Sess& ss = sess[(size_t) cur];
         conv = ss.conv; S = ss.S; kc = ss.kc; vc = ss.vc;
         ksc = ss.ksc; vsc = ss.vsc;
+        kseal = ss.kseal; vseal = ss.vseal; kraw = ss.kraw; vraw = ss.vraw;
         hlast = ss.hlast;
         pos = ss.pos;
         ss.used = ++use_clock;
@@ -2315,7 +3122,38 @@ struct Engine {
         n_sess = std::max(1, std::min(n_sessions, kVerify));
         vision = vision_;
         tmax = std::max(tmax_, kVerify);
+        kv_dump_init_from_env();   // T1 opt-in KV dump（env 未设置时立即返回，零行为变化）
         const auto& g = m->g;
+        if (kv_mode == KV_SEAL4_LOSSLESS && (g.head_dim != 256 || g.n_head_kv != 2)) {
+            std::fprintf(stderr,
+                         "strata-q36: --kv seal4_lossless requires head_dim 256 and n_head_kv 2 (this model: head_dim %d, "
+                         "n_head_kv %d)\n", (int) g.head_dim, (int) g.n_head_kv);
+            std::exit(2);
+        }
+        if (kv_mode == KV_SEAL4_Q4 && g.head_dim != 256) {
+            std::fprintf(stderr, "strata-q36: --kv seal4_q4 requires head_dim 256 (this model: head_dim %d)\n",
+                         (int) g.head_dim);
+            std::exit(2);
+        }
+        if (seal4_mode()) {
+            const Seal4Cfg s4c0 = seal4_cfg();
+            const char* why = nullptr;
+            if (kv_mode == KV_SEAL4_Q4 &&
+                K::kv_seal4_tr_validate_frame(s4c0.sink, s4c0.window, s4c0.block, s4c0.delta, &why) !=
+                    K::kv_seal4_tr_status::ok) {
+                std::fprintf(stderr, "strata-q36: bad seal4_q4 frame (sink %d window %d block %d delta %d): %s\n",
+                             s4c0.sink, s4c0.window, s4c0.block, s4c0.delta, why != nullptr ? why : "invalid");
+                std::exit(2);
+            }
+            if (n_sess > 1 || vision) {
+                std::fprintf(stderr,
+                             "strata-q36: --kv seal4_* supports one session and no --vision only (got sessions %d, "
+                             "vision %d)\n", n_sess, (int) vision);
+                std::exit(2);
+            }
+            // (m->has_mtp is the GGUF's loaded MTP block; --mtp N > 0 is rejected at the start, and with --mtp 0 the
+            // block never runs its attention pass, so its layer slot is allocated but never written or read)
+        }
         const size_t T = (size_t) tmax, N = (size_t) g.n_embd, Kp = (size_t) m->top_k, FF = (size_t) g.n_ff;
         const size_t C = (size_t) g.ssm_conv_channels;
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
@@ -2493,7 +3331,9 @@ struct Engine {
             // layers and the MTP block, and its recurrent state)
             size_t n_attn = m->has_mtp ? 1 : 0, n_gdn = 0;
             for (const Layer& L : m->layers) (L.attn ? n_attn : n_gdn) += 1;
-            const size_t kv_tok_1 = kv_tok_bytes((size_t) g.n_head_kv, (size_t) g.head_dim, n_attn, kv_mode);
+            const Seal4Cfg s4c = seal4_cfg();
+            const size_t kv_tok_1 = kv_tok_bytes((size_t) g.n_head_kv, (size_t) g.head_dim, n_attn, kv_mode,
+                                                 (size_t) ctx, seal4_mode() ? &s4c : nullptr);
             const size_t per = kv_tok_1 * (size_t) ctx +
                                (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4 * n_gdn;
             size_t fr0 = 0, tot0 = 0;
@@ -2532,6 +3372,7 @@ struct Engine {
             }
         }
         for (Sess& ss : sess) alloc_session(ss);
+        seal4_init();   // seal4: shared scratch, per-layer page state, q4 codebook / workspaces (no-op for other modes)
         if (n_sess > 1) {   // the batch rows' tables: per state index the session pointers, on the device
             const size_t ns = sess[0].conv.size();
             std::vector<float*> hc(ns * (size_t) n_sess), hs(hc), hk(hc), hv(hc), hks(hc), hvs(hc);
@@ -2580,6 +3421,7 @@ struct Engine {
                 return e == v ? dflt : x;
             };
             ckpt_n = (int) std::max<long long>(0, envn("STRATA_Q36_CKPT_N", 4));
+            if (seal4_mode()) ckpt_n = 0;   // seal4 v1: no GDN checkpoint resume (attention page / block pools are not snapshotted)
             ckpt_every = std::max<long long>(1, envn("STRATA_Q36_CKPT_EVERY", 4096));
             if (ckpt_n > 0) {
                 ckpt_conv_bytes = (size_t) g.ssm_conv_channels * (size_t) (g.ssm_d_conv - 1) * 4;
@@ -2601,12 +3443,34 @@ struct Engine {
                          (int) m->g.head_dim);
             std::exit(2);
         }
-        std::fprintf(stderr, "strata-q36: context %d cells, prompt chunk %d%s, K / V cache --kv %s (%.2f KiB per token, per "
-                             "attention layer), %.2f GiB of VRAM free\n", ctx, tmax, m->has_mtp ? ", MTP block loaded" : "",
-                     kv_name(kv_mode),
-                     (double) (m->g.n_head_kv * (kv_row_bytes((size_t) m->g.head_dim, kv_mode) +
-                                                 kv_scale_bytes((size_t) m->g.head_dim, kv_mode)) * 2) / 1024.0,
-                     (double) fr / (1 << 30));
+        {
+            const Seal4Cfg s4c = seal4_cfg();
+            const double kv_bpt = kv_bytes_per_token_layer((size_t) m->g.n_head_kv, (size_t) m->g.head_dim, kv_mode,
+                                                           (size_t) ctx, seal4_mode() ? &s4c : nullptr) / 1024.0;
+            if (seal4_mode()) {
+                if (kv_mode == KV_SEAL4_LOSSLESS) {
+                    const size_t pool = seal4_lossless_pool_bytes_part((size_t) ctx);
+                    std::fprintf(stderr,
+                                 "strata-q36: seal4_lossless: 16-token pages (K/V separate, 32 B page header, 12-bit main "
+                                 "codes + escape table, RAW fallback), page arena %zu B per layer per K/V, %.2f KiB per "
+                                 "token per attention layer, capacity %d tokens\n",
+                                 pool, kv_bpt, ctx);
+                } else {
+                    const int64_t mb = seal4_q4_max_blocks((size_t) ctx, s4c);
+                    const size_t bb = seal4_q4_block_bytes(s4c.block, (size_t) m->g.n_head_kv, (size_t) m->g.head_dim);
+                    const size_t rawb = (size_t) (s4c.sink + s4c.block + s4c.delta) * m->g.n_head_kv * m->g.head_dim * 2u;
+                    std::fprintf(stderr,
+                                 "strata-q36: seal4_q4: sink P=%d, window W=%d, block B=%d, delta=%d (first seal at T>=%d), "
+                                 "raw fp16 ring %zu B per K/V, sealed blocks max %lld x %zu B, K+V pool %zu B per layer, "
+                                 "%.2f KiB per token per attention layer, capacity %d tokens\n",
+                                 s4c.sink, s4c.window, s4c.block, s4c.delta, s4c.sink + s4c.block + s4c.delta, rawb,
+                                 (long long) mb, bb, 2u * (rawb + (size_t) mb * bb), kv_bpt, ctx);
+                }
+            }
+            std::fprintf(stderr, "strata-q36: context %d cells, prompt chunk %d%s, K / V cache --kv %s (%.2f KiB per token, per "
+                                 "attention layer), %.2f GiB of VRAM free\n", ctx, tmax, m->has_mtp ? ", MTP block loaded" : "",
+                         kv_name(kv_mode), kv_bpt, (double) fr / (1 << 30));
+        }
     }
 
     /// The recurrent state and the cache to a fresh sequence.
@@ -2625,6 +3489,8 @@ struct Engine {
         s0.ckpts.clear();
         s0.ckpt_next = 0;
         s0.ckpt_last_k = -1;
+        kv_dump_clear();   // T1 dump：新序列清空累积缓冲（保留层配置）
+        seal4_reset_state();   // seal4: new sequence forgets page offsets / cursors / encoded block counts
     }
 
     /// The newest GDN checkpoint of session ss at or below `l` (its position), or -1.
@@ -3140,6 +4006,17 @@ struct Engine {
                                                                       rows_mode ? nullptr : ksc[li],
                                                                       rows_mode ? nullptr : vsc[li], H, HKV, HD, m->n_rot,
                                                                       dpos, ctx, m->rope_base, m->eps, d_delta, mtab_now, rs);
+            else if (seal4_mode()) {
+                // seal4 (T4): compute q / gate and the new raw FP16 K/V rows into the FP16 scratch k16 / v16 (layout
+                // [kvh][ctx][pos][HD]), then encode the pages / seal the eligible blocks from them, then rebuild the
+                // scratch for cells [0, p0 + T) from the compressed pools (the attention kernels below read it).
+                RowSel rs0;
+                k_attn_prep_h<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate, k16, v16,
+                                                                     H, HKV, HD, m->n_rot, dpos, ctx, m->rope_base,
+                                                                     m->eps, d_delta, mtab_now, rs0);
+                seal4_write_chunk(li, p0, T);
+                seal4_build_f16(li, p0 + T);
+            }
             else
                 k_attn_prep_q4<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate,
                                                                       rows_mode ? nullptr : (int8_t*) kc[li],
@@ -3148,6 +4025,9 @@ struct Engine {
                                                                       rows_mode ? nullptr : (__half*) vsc[li], H, HKV, HD,
                                                                       m->n_rot, dpos, ctx, m->rope_base, m->eps, d_delta,
                                                                       mtab_now, rs);
+            // T1 opt-in KV dump：只读拷贝当前 prompt chunk 的 Q 与 K/V 缓存原值（默认关闭，不进入本分支）
+            if (kv_dump_prompt && !verify && !rows_mode && !graph_mode && !seal4_mode() && li < m->layers.size())
+                kv_dump_capture((int) li, T, p0, q, kc[li], vc[li]);
             if (T > kGemmT) {
                 // a prompt chunk: scores = Q K^T and out = P V as FP16 GEMMs (FP32 accumulation, FP32 scores) per KV
                 // head (its query heads one strided batch over the shared K / V), the causal softmax in between writing
@@ -3158,8 +4038,11 @@ struct Engine {
                 const int G = H / HKV;
                 const float one = 1.0f, zero = 0.0f;
                 // the prompt attention's operands stay FP16: fp32 converts, fp16 copies the rows (the stride differs), int8
-                // and fp4 dequantise into the same compact [kvh][P][HD] halves
-                if (kv_mode == KV_FP32) {
+                // and fp4 dequantise into the same compact [kvh][P][HD] halves; the seal4 modes already rebuilt k16 / v16
+                // above (layout [kvh][ctx][P][HD], so the per-kvh offset below uses ctx instead of P)
+                if (seal4_mode()) {
+                    // k16 / v16 hold the decoded / gathered FP16 cache for cells [0, P) — nothing to gather here
+                } else if (kv_mode == KV_FP32) {
                     k_kv_f16<<<grid1((int64_t) HKV * P * HD), kThreads, 0, st>>>(kc[li], vc[li], k16, v16, ctx, P, HD, HKV);
                 } else if (kv_mode == KV_FP16) {
                     CK(cudaMemcpy2DAsync(k16, (size_t) P * HD * 2, kc[li], (size_t) ctx * HD * 2, (size_t) P * HD * 2, HKV,
@@ -3178,7 +4061,7 @@ struct Engine {
                 for (int t0 = 0; t0 < T; t0 += tq) {
                     const int nt = std::min(tq, T - t0);
                     for (int kvh = 0; kvh < HKV; ++kvh) {
-                        const __half* Kh = k16 + (size_t) kvh * P * HD;
+                        const __half* Kh = k16 + (size_t) kvh * (seal4_mode() ? (size_t) ctx : (size_t) P) * HD;
                         const __half* Qh = q16 + ((size_t) t0 * H + kvh * G) * HD;
                         float* Sh = att_s + (size_t) kvh * G * nt * ldp;
                         if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, P, nt, HD, &one, Kh, CUDA_R_16F, HD,
@@ -3192,7 +4075,7 @@ struct Engine {
                     k_attn_softmax16<<<dim3(nt, H), kThreads, 0, st>>>(att_s, att_p16, ldp, nt, P, (int) p0 + t0,
                                                                        1.0f / sqrtf((float) HD));
                     for (int kvh = 0; kvh < HKV; ++kvh) {
-                        const __half* Vh = v16 + (size_t) kvh * P * HD;
+                        const __half* Vh = v16 + (size_t) kvh * (seal4_mode() ? (size_t) ctx : (size_t) P) * HD;
                         const __half* Sh = att_p16 + (size_t) kvh * G * nt * ldp;
                         float* Oh = att + ((size_t) t0 * H + kvh * G) * HD;
                         if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, nt, P, &one, Vh, CUDA_R_16F, HD,
@@ -3213,8 +4096,13 @@ struct Engine {
                     const int nt = std::min(rows_per, T - t0);
                     const int nc = graph_mode ? n_chunk
                                               : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
-                    // --kv picks the reader that matches the store (fp32 is the original kernel)
-                    if (kv_mode == KV_FP32)
+                    // --kv picks the reader that matches the store (fp32 is the original kernel); seal4 reads the
+                    // decoded / gathered FP16 scratch k16 / v16 through the FP16 reader
+                    if (seal4_mode())
+                        k_attn_part16<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, k16, v16, dpos, t0, H, HKV, ctx,
+                                                                               1.0f / sqrtf((float) HD), n_chunk, pacc,
+                                                                               pm, pl, rs);
+                    else if (kv_mode == KV_FP32)
                         k_attn_part<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : kc[li],
                                                                              rows_mode ? nullptr : vc[li], dpos, t0, H, HKV,
                                                                              ctx, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
@@ -3410,13 +4298,13 @@ struct Engine {
             }
             // `layer()` 刚写出的残差是 `x`；l ≥ 1（layer 0 无方向）且该层有单元、steer 已启用时注入，
             // 随后由 steer_inject() 按 `wn` 重算 `hout`，使下一层读到的是注入后的残差（§10 #10）。
-            if (steer_phase && steer.enabled && l >= (size_t) strata::steer::kLayerMin &&
-                l <= (size_t) strata::steer::kLayerMax && steer.unit_count[l] > 0) {
+            if (steer_phase && steer.cur().enabled && l >= (size_t) strata::steer::kLayerMin &&
+                l <= (size_t) strata::steer::kLayerMax && steer.cur().unit_count[l] > 0) {
                 steer_inject((int) l, T, wn, hout);
                 ++steer_layers;
             }
         }
-        if (steer_layers > 0) steer.audit_rows += T;   // 审计账本按 token 行推进（同一次 forward 的每层共用这些行）
+        if (steer_layers > 0) steer.cur().audit_rows += T;   // 审计账本按 token 行推进（同一次 forward 的每层共用这些行）
         if (heads > 0) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
     }
     /// logits [n][V] = W_out hn rows, and each row's greedy pick.
@@ -4102,7 +4990,11 @@ struct Engine {
             CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
             chunk_pictures(pos, T);
+            const bool dump_this = kv_dump_on && !warming;
+            kv_dump_prompt = dump_this;
             forward(T, pos, i + T == n ? 1 : 0, false, false);
+            kv_dump_prompt = false;
+            if (dump_this) ++kv_dump_chunks;
             if (m->has_mtp && mtp_d > 0) {
                 // seeds: h_{q-1} for each row q: hlast, then this chunk's rows 0 .. T - 2 (in `y`, free here)
                 CK(cudaMemcpyAsync(mtp_seed(), hlast, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
@@ -4123,6 +5015,8 @@ struct Engine {
                 return i + T;
             }
         }
+        if (kv_dump_on && !warming && kv_dump_chunks > 0)
+            if (!kv_dump_flush()) std::exit(1);   // T1 opt-in KV dump：prompt 读完落盘
         if (m->hybrid) rebalance(hybrid_swaps_after_prompt);
         return n;
     }
@@ -4290,6 +5184,10 @@ struct Engine {
     /// pictures' offset (for a conversation read in one session that continues in another).
     void copy_session(int src, int dst) {
         if (src == dst) return;
+        if (seal4_mode()) {   // seal4 is single-session (--batch > 1 is rejected at start): no cross-session copy
+            std::fprintf(stderr, "strata-q36: seal4: copy_session is not supported\n");
+            std::exit(2);
+        }
         sess[(size_t) cur].pos = pos;
         const auto& g = m->g;
         const Sess& a = sess[(size_t) src];
@@ -5118,6 +6016,16 @@ struct Serve {
     // takes ~0.15 s at 512 tokens, a window ~0.012 s: more windows give the decoding slots more of the time a read takes)
     int read_windows = 1;
 
+#if defined(STRATA_GBIND)
+    // ---- `GBIND`（T9a：请求级 bind + ack）----
+    bool gbind = false;                        // `--gbind`：运行闸门（编译闸门之外的第二道）
+    int gbind_window_ms = 100;                 // 检查点等待上界（与 `GBIND.deadline_ms` 分离，见设计 D-1）
+    unsigned long long bind_rid = 0;           // 当前在飞请求的 request_id（`GEN request_id=` 给出；0 = 无）
+    unsigned long long last_bind_rid = 0;      // 上一轮已结束的 request_id（迟到行据此回 `late`，INV-B2）
+    bool bind_done = false;                    // 检查点已结束（之后到达的 `GBIND` 一律 late）
+    bool bind_applied = false;                 // 本请求已换过指针（`BIND_OK{applied:true}` 只在这里为真）
+#endif
+
     explicit Serve(Engine& e) : E(e), slots((size_t) e.n_sess) {
         if (const char* v = std::getenv("STRATA_Q36_READ_WINDOWS")) read_windows = std::max(0, std::min(64, std::atoi(v)));
     }
@@ -5133,15 +6041,143 @@ struct Serve {
         }
         int code = 0;
         std::string err;
-        if (!E.steer_bind(pr.request, code, err)) {
+        if (!E.steer_bind(pr.request, code, err, E.steer.stage())) {
             std::printf("%s\n", strata::steer::serialize_steer_err(code, err).c_str());
             std::fflush(stdout);
             return;
         }
-        std::printf("%s\n", strata::steer::serialize_steer_ok(pr.request.request_id, E.steer.n_units, E.steer.loaded_dirs)
+        E.steer.stage().provenance = Engine::Provenance::ProvSticky;
+        E.steer.swap_bind();   // 粘性路径单线程：写满 staging 后立即换指针（`STEER_OK` 的文本一字节不变）
+        std::printf("%s\n", strata::steer::serialize_steer_ok(pr.request.request_id, E.steer.cur().n_units,
+                                                             E.steer.cur().loaded_dirs)
                                 .c_str());
         std::fflush(stdout);
     }
+
+#if defined(STRATA_GBIND)
+    /// `GBIND <rid> <hash|-> <deadline_ms> <json>`：主循环侧的**拒绝**入口（无在飞 / rid 不符 / 迟到）。
+    /// 绝不在这里应用绑定——应用只发生在 `bind_checkpoint()`（INV-B3：`BIND_OK` 的写点唯一 = 1）。
+    /// 也绝不塞进 `poll_control()`：那会继承 G7 的批量串扰风险（设计 §5 细则 3）。
+    void bind_command(const std::string& line) {
+        const strata::steer::BindParseResult pr = strata::steer::parse_bind_line(line);
+        const char* phase = bind_rid == 0 ? "idle" : "decode";
+        std::string ack;
+        if (!pr.ok) {
+            ack = strata::steer::serialize_bind_err(pr.cmd.request_id, "bad_header", pr.message, phase, false, 0.0);
+        } else if (bind_rid == 0 && pr.cmd.request_id == last_bind_rid) {
+            // 轮已结束（检查点早已过去）：同一 rid 的补发一律 late/decode（INV-B2：不改任何状态）
+            ack = strata::steer::serialize_bind_err(pr.cmd.request_id, "late",
+                                                   "the bind window of this request is closed", "decode", false, 0.0);
+        } else if (bind_rid == 0) {
+            ack = strata::steer::serialize_bind_err(pr.cmd.request_id, "no_active_request", "no request is in flight",
+                                                   phase, false, 0.0);
+        } else if (pr.cmd.request_id != bind_rid) {
+            ack = strata::steer::serialize_bind_err(pr.cmd.request_id, "bind_busy",
+                                                   "another request is in flight", phase, false, 0.0);
+        } else {
+            ack = strata::steer::serialize_bind_err(pr.cmd.request_id, "late",
+                                                   "the bind window of this request is closed", phase, false, 0.0);
+        }
+        std::printf("%s\n", ack.c_str());
+        std::fflush(stdout);
+    }
+
+    /// prefill 完成、首个 decode kernel 之前的**唯一**检查点。
+    /// 超时 → identity release（不写 `BIND_OK`）；`steer_bind()` 失败 → `aborted=true`（调用方不采样、不产 `T`）。
+    void bind_checkpoint(unsigned long long rid, const Clock::time_point& t0, double t2_ms, bool& aborted) {
+        aborted = false;
+        bind_rid = rid;
+        bind_done = false;
+        bind_applied = false;
+        strata::steer::BindParseResult pr;
+        bool have_line = false;
+        const auto deadline = Clock::now() + std::chrono::milliseconds(gbind_window_ms);
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            while (!have_line && !eof && !stop.load()) {
+                for (auto it = lines.begin(); it != lines.end(); ++it) {
+                    if (it->rfind("GBIND ", 0) != 0) continue;
+                    pr = strata::steer::parse_bind_line(*it);
+                    lines.erase(it);
+                    have_line = true;
+                    break;
+                }
+                if (have_line) break;
+                if (cv.wait_until(lk, deadline) == std::cv_status::timeout) break;
+            }
+        }
+        bind_done = true;
+        if (!have_line) {   // 该候选从未提交 → identity release（FR-10 唯一允许的"恒等并继续"）
+            std::printf("INFO bind_window request_id=%llu state=%s\n", rid, stop.load() ? "stop" : "timeout");
+            std::fflush(stdout);
+            return;
+        }
+        std::string ack;
+        if (pr.cmd.request_id != rid) {
+            ack = strata::steer::serialize_bind_err(pr.cmd.request_id, "bind_busy", "the line is for another request",
+                                                   "prefill_done", true, t2_ms);
+        } else if (!pr.ok) {
+            ack = strata::steer::serialize_bind_err(rid, "bad_body", pr.message, "prefill_done", true, t2_ms);
+        } else if (ms_since(t0) - t2_ms > (double) pr.cmd.deadline_ms + 0.5) {
+            ack = strata::steer::serialize_bind_err(rid, "deadline_exceeded",
+                                                   "the line missed its own deadline_ms", "prefill_done", true, t2_ms);
+        } else {
+            int code = strata::steer::kSteerOk;
+            std::string err;
+            const bool all_or_nothing =
+                E.steer_bind(pr.cmd.request, code, err, E.steer.stage(), Engine::Provenance::ProvRequest);
+            if (!all_or_nothing) {
+                aborted = true;   // 拒绝 ≠ 恒等：不采样、不产 `T`（设计 §6）
+                ack = strata::steer::serialize_bind_err(
+                    rid, "bind_rejected",
+                    std::string(strata::steer::steer_err_name(code)) + "(" + std::to_string(code) + "): " + err,
+                    "prefill_done", true, t2_ms);
+            } else if (E.steer.stage().n_units != (int) pr.cmd.request.units.size()) {
+                aborted = true;   // 防御性不变式：现状是全或无，未来改动不得破坏
+                ack = strata::steer::serialize_bind_err(rid, "bind_partial", "the bind is not all-or-nothing",
+                                                       "prefill_done", true, t2_ms);
+            } else {
+                E.steer.stage().provenance =
+                    pr.cmd.identity_release ? Engine::Provenance::ProvNone : Engine::Provenance::ProvRequest;
+                E.steer.swap_bind();   // 先换指针、再回 ack：`BIND_OK` 之后读到的就是这份绑定
+                const double t4_ms = ms_since(t0);
+                if (pr.cmd.identity_release) {
+                    ack = strata::steer::serialize_bind_ok(rid, "-", false, "identity_release", 0, 0, t2_ms, t4_ms,
+                                                          t4_ms - t2_ms, pr.cmd.deadline_ms);
+                } else {
+                    bind_applied = true;
+                    ack = strata::steer::serialize_bind_ok(rid, pr.cmd.hash, true, "applied", E.steer.cur().n_units,
+                                                          E.steer.cur().loaded_dirs, t2_ms, t4_ms, t4_ms - t2_ms,
+                                                          pr.cmd.deadline_ms);
+                }
+            }
+        }
+        std::printf("%s\n", ack.c_str());
+        std::fflush(stdout);
+    }
+
+    /// `DONE` 之前把**请求级**绑定清回恒等（INV-B1）。`STEER` 留下的粘性绑定不受影响（`bind_applied == false` 时直接返回）。
+    void bind_release() {
+        const bool was = bind_applied;
+        const unsigned long long finished = bind_rid;
+        bind_done = false;
+        bind_rid = 0;
+        bind_applied = false;
+        if (finished != 0) last_bind_rid = finished;
+        if (!was) return;
+        strata::steer::SteerRequest ident;
+        ident.version = strata::steer::kProtocolVersion;
+        ident.enabled = false;
+        ident.n_streams = 1;
+        ident.hidden = E.steer.hidden;
+        int code = strata::steer::kSteerOk;
+        std::string err;
+        if (E.steer_bind(ident, code, err, E.steer.stage())) {
+            E.steer.stage().provenance = Engine::Provenance::ProvNone;
+            E.steer.swap_bind();
+        }
+    }
+#endif
 
     /// BSTOP / BYIELD lines among the queued ones: applied now (a window is a moment away at most).
     void poll_control() {
@@ -5428,6 +6464,7 @@ struct Serve {
         const long long max_new = std::strtoll(p, &p, 10);
         Sampling smp;
         std::vector<uint64_t> img_keys;
+        unsigned long long req_rid = 0;   // T9a P0：`GEN request_id=`（配对键；不改变 bind 时机）
         for (;;) {
             while (*p == ' ') ++p;
             const char* st0 = p;
@@ -5446,6 +6483,10 @@ struct Serve {
             else if (key == "penalty_freq") smp.freq = std::strtof(v, nullptr);
             else if (key == "penalty_present") smp.present = std::strtof(v, nullptr);
             else if (key == "seed") smp.seed = std::strtoull(v, nullptr, 10);
+#if defined(STRATA_GBIND)
+            // 旧引擎对本 key 静默忽略（本循环没有 else 分支），因此可先灰度下发。
+            else if (key == "request_id") req_rid = std::strtoull(v, nullptr, 10);
+#endif
             else if (key == "img_keys") {
                 const char* q = v;
                 img_keys.clear();
@@ -5493,7 +6534,7 @@ struct Serve {
         }
         stop.store(false);
         // §10 #9：请求开始时按 request_id 绑定（单槽位）的 steer 状态重置审计账本；prefill 相位不注入
-        if (E.steer.enabled) E.steer_begin();
+        if (E.steer.cur().enabled) E.steer_begin();
         // ---- the session: the held state continues when the request extends it (or resumes from a GDN checkpoint)
         const int s = adm ? slot : pick_session(ids, ir.imgs);
         Engine::Sess& ss = E.sess[(size_t) s];
@@ -5565,13 +6606,37 @@ struct Serve {
         }
         E.sess[(size_t) E.cur].pos = E.pos;
         const double prompt_ms = ms_since(t0);
+#if defined(STRATA_GBIND)
+        // t2：prefill 完成点；同一 `t0`（L5537）的同一 `steady_clock`。`PP` 可能不出现（fresh==0），故不依赖它。
+        if (gbind) {
+            std::printf("INFO prefill_done request_id=%llu t2_ms=%.3f\n", req_rid, prompt_ms);
+            std::fflush(stdout);
+        }
+#endif
         if (cancelled) {
             E.steer_audit_line();   // §10 #11：取消路径也要回传审计汇总（`INFO` 行在 `DONE` 之前）
+#if defined(STRATA_GBIND)
+            if (gbind) bind_release();   // 检查点尚未执行：只清 `bind_rid/bind_done` 簿记
+#endif
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0 0 0 0.0 %lld 0\n", ids.size(), prompt_ms, reuse, (long long) got);
             if (adm) std::printf("BADM %d 0\n", slot);
             std::fflush(stdout);
             return;
         }
+#if defined(STRATA_GBIND)
+        if (gbind) {
+            bool aborted = false;
+            bind_checkpoint(req_rid, t0, prompt_ms, aborted);
+            if (aborted) {   // 拒绝 → 不采样、不产 `T`；`DONE` 的字段个数与次序不变（设计 §6）
+                E.steer_audit_line();
+                bind_release();
+                std::printf("DONE 0 %zu %.1f 0.0 aborted 0 0 %zu 0 0 0 0 0.0 %lld 0\n", ids.size(), prompt_ms, reuse,
+                            (long long) got);
+                std::fflush(stdout);
+                return;
+            }
+        }
+#endif
         std::mt19937_64 rng(smp.seed);
         // #4590: the penalties count the reply's tokens (and the fed-back last prompt token), not the prompt; STRATA_PENALTY_PROMPT=1
         // restores the old window.  `ids` is the request's full prompt whether or not the session was resumed.
@@ -5580,6 +6645,9 @@ struct Serve {
         const auto d0 = Clock::now();
         long long produced = 0, offered = 0, accepted = 0;
         const char* finish = "length";
+#if defined(STRATA_GBIND)
+        bool decode_started = false;   // t5 只写一次（首个 decode kernel 之前）
+#endif
         // greedy requests alone with the MTP block: speculative steps of mtp_d drafts (verified, so the text is the greedy
         // text); sampled ones, and requests beside others, one token at a time
         // (STRATA_Q36_MTP_SAMPLED=1: opt-in toggle allowing sampled requests to utilize MTP speculative drafting)
@@ -5641,6 +6709,13 @@ struct Serve {
                 return true;
             };
             if (!emit(nx)) break;
+#if defined(STRATA_GBIND)
+            if (gbind && !decode_started) {   // t5 = 首个 decode kernel；首 token 采样是 t6，不并入（U-E）
+                decode_started = true;
+                std::printf("INFO decode_start request_id=%llu t5_ms=%.3f\n", req_rid, ms_since(t0));
+                std::fflush(stdout);
+            }
+#endif
             if (n_active > 0) window();
             if (spec && n_active == 0 && E.pos + E.mtp_d + 1 <= E.ctx) {
                 const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop);
@@ -5671,6 +6746,9 @@ struct Serve {
         E.sess[(size_t) E.cur].pos = E.pos;
         const double decode_ms = ms_since(d0);
         E.steer_audit_line();   // §10 #5/#11：`INFO steer_audit {...}` 在 `DONE` 之前，`DONE` 自身字段次序不变
+#if defined(STRATA_GBIND)
+        if (gbind) bind_release();   // INV-B1：审计行已写出，`DONE` 之前把请求级绑定清回恒等
+#endif
         std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
                     decode_ms, finish, accepted, offered, reuse, (long long) fresh);
         std::fflush(stdout);
@@ -5729,6 +6807,11 @@ struct Serve {
             } else if (line.rfind("STEER ", 0) == 0) {
                 // §10 #8：`STEER` 是独立控制行，必须排在 GEN 派发之前（不进 GEN 的 key=value 白名单）
                 steer_command(line);
+#if defined(STRATA_GBIND)
+            } else if (line.rfind("GBIND ", 0) == 0) {
+                // 主循环只回"迟到 / 无在飞 / 多槽不支持"，绝不应用（G7：不塞进 poll_control）
+                bind_command(line);
+#endif
             } else if (line.rfind("GEN", 0) == 0 || line.rfind("BGEN", 0) == 0) {
                 request(line);
             } else {
@@ -5742,6 +6825,11 @@ struct Serve {
 
 int serve(Engine& E) {
     Serve sv(E);
+#if defined(STRATA_GBIND)
+    sv.gbind = E.gbind;
+    sv.gbind_window_ms = E.gbind_window_ms;
+    if (sv.gbind) std::printf("INFO gbind=1 window_ms=%d\n", sv.gbind_window_ms);
+#endif
     return sv.run();
 }
 
@@ -5755,13 +6843,30 @@ int strata::qwen35::run(int argc, char** argv) {
     double expert_vram = -1.0;
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1;
-    bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
-    int kv_mode = KV_FP32;   // --kv: fp32 (the default), fp16, fp8 (int8) or fp4 (q4_0, rotated)
+    bool serve_mode = false, graph = true, vision = false, batch_mtp = false, fixed_experts = false;
+#if defined(STRATA_GBIND)
+    bool gbind_flag = false;       // `--gbind`
+    int gbind_window_ms = 100;     // `--gbind-window`：检查点等待上界
+#endif
+    int kv_mode = KV_FP32;   // --kv: fp32 (the default), fp16, fp8 (int8), fp4 (q4_0, rotated), seal4_lossless, seal4_q4
+    // --seal4-*: optional seal4_q4 frame parameters (defaults: sink 16, window 256, block 128, delta 192)
+    int seal4_block = 128, seal4_window = 256, seal4_sink = 16, seal4_delta = 192;
+    bool seal4_param_given = false;
+    std::string seal4_param_name;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
             if (i + 1 >= argc) { std::fprintf(stderr, "strata-q36: %s needs a value\n", a.c_str()); std::exit(2); }
             return argv[++i];
+        };
+        auto int_of = [&](const std::string& name, const std::string& s) -> int {
+            char* e = nullptr;
+            const long v = std::strtol(s.c_str(), &e, 10);
+            if (s.empty() || e == s.c_str() || *e != '\0') {
+                std::fprintf(stderr, "strata-q36: %s needs an integer (got \"%s\")\n", name.c_str(), s.c_str());
+                std::exit(2);
+            }
+            return (int) v;
         };
         // strata's names where they mean the same thing (the family switch passes strata's command line on)
         if (a == "--model" || a == "--native") model = next();
@@ -5794,6 +6899,9 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--batch" || a == "--slots") batch = std::atoi(next().c_str());   // sessions decoding together
         else if (a == "--batch-mtp") batch_mtp = true;                                  // ... each verifying an MTP proposal
         else if (a == "--expert-vram") expert_vram = std::atof(next().c_str());   // GiB for the routed experts
+        // 标定/复现：固定专家槽位（= STRATA_Q36_FIXED_SLOTS），不做运行期换槽。同一 probe 序列的残差 dump
+        // 因此逐 bit 可复现（换槽会改变逐专家累加顺序，见 docs/QWEN36.md 的 hybrid 一节）
+        else if (a == "--fixed-experts") fixed_experts = true;
         else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
         else if (a == "--expert-slots") expert_slots = std::atoi(next().c_str());
         else if (a == "--dump-expert-profile") dump_profile = next();   // STRP profile of the routing counts
@@ -5804,6 +6912,11 @@ int strata::qwen35::run(int argc, char** argv) {
         // `STEER` v1 的方向表（GGUF 或 steer_vectors.json）：COLD 期一次读入并上卡；缺省不启用 steer
         // （`STEER` 行会被拒成 `STEER_ERR` + 恒等，见 steer_bind()）。
         else if (a == "--steer-vectors") steer_vectors = next();
+#if defined(STRATA_GBIND)
+        // T9a：请求级 bind + ack 的运行闸门（编译期还要 -DSTRATA_GBIND=1；两道都开才启用）
+        else if (a == "--gbind") gbind_flag = true;
+        else if (a == "--gbind-window") gbind_window_ms = std::max(1, std::min(5000, std::atoi(next().c_str())));
+#endif
         // 一次性 steer（`--tokens` 模式的对拍入口）：文件里是一整条 `STEER {json}` 行（与 §7.1 / serve 同格式）。
         // 绑定的单元在 decode（单 token forward）相位注入，与 serve 的 `STEER` 行同一条路径。
         else if (a == "--steer-json") steer_json = next();
@@ -5811,15 +6924,44 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--probe-file") probe_file = next();
         else if (a == "--dump-residuals-dir") dump_res_dir = next();
         else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
+        else if (a == "--kv-resident" || a.rfind("--kv-resident=", 0) == 0) {
+            // q36 has no KV streaming / resident mode (that option belongs to the generic engine); reject explicitly
+            std::fprintf(stderr, "strata-q36: --kv-resident is not supported by this engine (q36 has no KV resident / "
+                                 "streaming mode; seal4 modes do not support KV streaming)\n");
+            return 2;
+        }
+        else if (a == "--seal4-block" || a.rfind("--seal4-block=", 0) == 0) {
+            seal4_block = int_of("--seal4-block", a == "--seal4-block" ? next() : a.substr(std::string("--seal4-block=").size()));
+            if (!seal4_param_given) seal4_param_name = "--seal4-block";
+            seal4_param_given = true;
+        }
+        else if (a == "--seal4-window" || a.rfind("--seal4-window=", 0) == 0) {
+            seal4_window = int_of("--seal4-window", a == "--seal4-window" ? next() : a.substr(std::string("--seal4-window=").size()));
+            if (!seal4_param_given) seal4_param_name = "--seal4-window";
+            seal4_param_given = true;
+        }
+        else if (a == "--seal4-sink" || a.rfind("--seal4-sink=", 0) == 0) {
+            seal4_sink = int_of("--seal4-sink", a == "--seal4-sink" ? next() : a.substr(std::string("--seal4-sink=").size()));
+            if (!seal4_param_given) seal4_param_name = "--seal4-sink";
+            seal4_param_given = true;
+        }
+        else if (a == "--seal4-delta" || a.rfind("--seal4-delta=", 0) == 0) {
+            seal4_delta = int_of("--seal4-delta", a == "--seal4-delta" ? next() : a.substr(std::string("--seal4-delta=").size()));
+            if (!seal4_param_given) seal4_param_name = "--seal4-delta";
+            seal4_param_given = true;
+        }
         else if (a == "--kv" || a.rfind("--kv=", 0) == 0) {
-            // the K / V cache's width: fp32 (default, the engine's own), fp16 (half), fp8/int8 (quarter) or fp4 (rotated q4_0).
+            // the K / V cache's width: fp32 (default), fp16, fp8/int8, fp4 (rotated q4_0), or the seal4 modes.
             const std::string v = a == "--kv" ? next() : a.substr(5);
             if (v == "fp32" || v == "f32") kv_mode = KV_FP32;
             else if (v == "fp16" || v == "f16" || v == "half") kv_mode = KV_FP16;
             else if (v == "fp8" || v == "int8" || v == "q8" || v == "q8_0") kv_mode = KV_INT8;
             else if (v == "fp4" || v == "q4" || v == "q4_0") kv_mode = KV_Q4;
+            else if (v == "seal4_lossless" || v == "seal4-lossless") kv_mode = KV_SEAL4_LOSSLESS;
+            else if (v == "seal4_q4" || v == "seal4-q4") kv_mode = KV_SEAL4_Q4;
             else {
-                std::fprintf(stderr, "strata-q36: --kv takes fp32, fp16, fp8 or fp4 (not %s)\n", v.c_str());
+                std::fprintf(stderr, "strata-q36: --kv takes fp32, fp16, fp8, fp4, seal4_lossless or seal4_q4 (not %s)\n",
+                             v.c_str());
                 return 2;
             }
         }
@@ -5832,13 +6974,65 @@ int strata::qwen35::run(int argc, char** argv) {
             if (val) ++i;
         } else {
             std::fprintf(stderr,
-                         "usage: strata-q36 --model GGUF [--max-context 32768] [--chunk 512] [--no-graph]\n"
+                         "usage: strata-q36 --model GGUF [--max-context 32768] [--chunk 512] [--no-graph] [--fixed-experts]\n"
                          "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
                          "--bench-tg N | --probe-file F --dump-residuals-dir D)\n");
             return 2;
         }
     }
     if (model.empty()) { std::fprintf(stderr, "strata-q36: --model is required\n"); return 2; }
+    {
+        // seal4 fail-fast: option combinations and frame constraints checked before the model is loaded
+        const bool seal4_sel = kv_is_seal4(kv_mode);
+        if (!seal4_sel && seal4_param_given) {
+            std::fprintf(stderr, "strata-q36: %s applies to --kv seal4_q4 only (current --kv %s)\n",
+                         seal4_param_name.c_str(), kv_name(kv_mode));
+            return 2;
+        }
+        if (kv_mode == KV_SEAL4_LOSSLESS && seal4_param_given) {
+            std::fprintf(stderr, "strata-q36: %s is a seal4_q4-only option (seal4_lossless uses fixed 16-token pages)\n",
+                         seal4_param_name.c_str());
+            return 2;
+        }
+        if (kv_mode == KV_SEAL4_Q4) {
+            const char* why = nullptr;
+            if (K::kv_seal4_tr_validate_frame(seal4_sink, seal4_window, seal4_block, seal4_delta, &why) !=
+                K::kv_seal4_tr_status::ok) {
+                std::fprintf(stderr,
+                             "strata-q36: bad seal4_q4 frame parameters (sink %d, window %d, block %d, delta %d): %s\n",
+                             seal4_sink, seal4_window, seal4_block, seal4_delta, why != nullptr ? why : "invalid");
+                return 2;
+            }
+        }
+        if (seal4_sel) {
+            if (batch > 1) {
+                std::fprintf(stderr, "strata-q36: --kv seal4_* is single-session only: --batch %d is not supported\n", batch);
+                return 2;
+            }
+            if (batch_mtp) {
+                std::fprintf(stderr, "strata-q36: --kv seal4_* does not support --batch-mtp\n");
+                return 2;
+            }
+            if (mtp_d > 0) {
+                std::fprintf(stderr, "strata-q36: --kv seal4_* does not support --mtp %d (the MTP block is not wired for "
+                                     "seal4)\n", mtp_d);
+                return 2;
+            }
+            if (vision) {
+                std::fprintf(stderr, "strata-q36: --kv seal4_* does not support --vision\n");
+                return 2;
+            }
+        }
+    }
+    if (fixed_experts) {
+        // 与测试开关同一语义：place 之后不再 rebalance，专家在 GPU/CPU 的归属整轮固定
+#if defined(_WIN32)
+        _putenv_s("STRATA_Q36_FIXED_SLOTS", "1");
+#else
+        setenv("STRATA_Q36_FIXED_SLOTS", "1", 0);
+#endif
+        std::fprintf(stderr, "strata-q36: experts fixed (--fixed-experts): no slot rebalancing, dumps are reproducible\n");
+    }
     if (strata::core::apply_default_cuda_module_loading()) {
         std::fprintf(stderr, "strata-q36: volta-forever detected: setting CUDA_MODULE_LOADING=LAZY\n");
     }
@@ -5886,13 +7080,19 @@ int strata::qwen35::run(int argc, char** argv) {
     }
     Engine E;
     E.kv_mode = kv_mode;
+    E.seal4_block = seal4_block;
+    E.seal4_window = seal4_window;
+    E.seal4_sink = seal4_sink;
+    E.seal4_delta = seal4_delta;
     E.dump_profile = dump_profile;
     E.native_path = model;
     E.peer_device = peer_device;
     E.peer_slots = peer_slots;
     E.peer_reserve_mib = peer_reserve;
     E.expert_profile = expert_profile;
-    E.use_graph = graph;
+    // seal4 is host-orchestrated per layer (page / block encode and decode), so the decode graph stays off for it;
+    // every other mode keeps its graph exactly as before.
+    E.use_graph = graph && !kv_is_seal4(kv_mode);
     if (chunk == 0) {
         // auto: the largest chunk (4096 .. 1024) that fits beside every expert in VRAM; 2048 when they will not all fit (a prompt chunk streams every layer's
         // experts over PCIe once, so a bigger chunk pays that once for more tokens)
@@ -5920,7 +7120,10 @@ int strata::qwen35::run(int argc, char** argv) {
             const int ns = std::max(1, batch);
             size_t n_attn = m.has_mtp ? 1 : 0;
             for (const Layer& L : m.layers) if (L.attn) ++n_attn;
-            const double kv_one = (double) kv_tok_bytes((size_t) m.g.n_head_kv, (size_t) m.g.head_dim, n_attn, kv_mode);
+            Seal4Cfg s4c;
+            s4c.block = seal4_block; s4c.window = seal4_window; s4c.sink = seal4_sink; s4c.delta = seal4_delta;
+            const double kv_one = (double) kv_tok_bytes((size_t) m.g.n_head_kv, (size_t) m.g.head_dim, n_attn, kv_mode,
+                                                         (size_t) ctx, kv_is_seal4(kv_mode) ? &s4c : nullptr);
             const double kv_shared = (double) (m.g.n_head_kv * m.g.head_dim * 2 * 2);   // fp16 K / V copies for prompt attention
             const double sess_extra = std::max(0.0, (double) ctx * (kv_one * ns + kv_shared) - 8192.0 * (kv_one + kv_shared));
             const int cap = ns > 1 ? 1024 : 4096;
@@ -5982,6 +7185,14 @@ int strata::qwen35::run(int argc, char** argv) {
     // `STEER` v1 的 COLD 期：方向表 + 上卡 + 固定审计账本。失败只打印 `ERR steer_tables: ...`（steer 恒等，服务继续）。
     if (!steer_vectors.empty()) E.steer_load(steer_vectors);
     else std::fprintf(stderr, "strata-q36: --steer-vectors not given: `STEER` lines are refused and the engine runs identically\n");
+#if defined(STRATA_GBIND)
+    E.gbind = gbind_flag;
+    E.gbind_window_ms = gbind_window_ms;
+    if (E.gbind && E.n_sess > 1) {   // G6：多槽窗口不注入、也没有 t2~t5 窗口，v1 显式排除
+        std::fprintf(stderr, "strata-q36: --gbind is single-request only: --batch %d is not supported with it\n", E.n_sess);
+        return 2;
+    }
+#endif
     // `--steer-json FILE`（一次性对拍）：读完方向表后立刻绑定单元并开一轮审计，`--tokens` 的 decode 就会注入。
     if (!steer_json.empty()) {
         if (steer_vectors.empty()) {
@@ -6006,11 +7217,13 @@ int strata::qwen35::run(int argc, char** argv) {
         }
         int code = strata::steer::kSteerOk;
         std::string err;
-        if (!E.steer_bind(pr.request, code, err)) {
+        if (!E.steer_bind(pr.request, code, err, E.steer.stage())) {
             std::fprintf(stderr, "strata-q36: --steer-json: %s\n",
                          strata::steer::serialize_steer_err(code, err).c_str());
             return 2;
         }
+        E.steer.stage().provenance = Engine::Provenance::ProvSticky;
+        E.steer.swap_bind();
         E.steer_begin();
         std::fprintf(stderr, "strata-q36: --steer-json: request %llu bound, %zu unit(s); the decode phase injects\n",
                      (unsigned long long) pr.request.request_id, pr.request.units.size());

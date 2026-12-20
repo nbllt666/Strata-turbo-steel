@@ -578,7 +578,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # （两者纯 host，COLD 期一次）与路径 B 的残差注入 kernel。三者只被 qwen35 引擎使用，因此与它同一个 target。
   # steer_apply.cu 读 `include/cx_steer/scalar_step.hpp`（CX-S 仓库根的单一 header），所以下面补一个 CX-S 的
   # include 目录；它跟随 vendor 一起被搬走、没有该目录时只告警（此时入口不可用，构建到时报错）。
+  # seal4 (T4 wiring): the standalone KVSeal-style lossless page codec (T2) and the SealKV-style K4V4 trellis kernels
+  # (T3), compiled into the qwen35 engine library so `strata-q36` can run `--kv seal4_lossless` / `--kv seal4_q4`.
   add_library(strata_qwen35 STATIC src/qwen35/q36_engine.cu
+                                  src/qwen35/q36_seal4_lossless.cu
+                                  src/qwen35/q36_seal4_trellis.cu
                                   src/steer/steer_protocol.cpp
                                   src/steer/steer_tables.cpp
                                   src/steer/steer_apply.cu)
@@ -589,6 +593,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_include_directories(strata_qwen35 PRIVATE "${_strata_cx_root}/include")
   else()
     message(WARNING "strata: ${_strata_cx_root}/include/cx_steer/scalar_step.hpp not found - the qwen35 STEER entry will not compile")
+  endif()
+  # `GBIND`（T9a）：请求级 bind + ack。默认 OFF：关闭时源码里的 `#if defined(STRATA_GBIND)` 整块不参与编译，
+  # 产物与基线逐字节一致（`GBIND_DESIGN.md` AC-5）。运行期还要 `--gbind`，两道都开才生效。
+  option(STRATA_GBIND "Build the q36 GBIND request-level bind/ack control lines (T9a)" OFF)
+  if(STRATA_GBIND)
+    target_compile_definitions(strata_qwen35 PUBLIC STRATA_GBIND=1)
   endif()
   target_link_libraries(strata_qwen35 PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target})
   if(STRATA_NATIVE_EXPERTS)

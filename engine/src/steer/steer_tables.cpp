@@ -469,11 +469,56 @@ void SteerTables::reset(int h, int layers, int dirs_count) {
   num_layers = layers;
   max_dirs = dirs_count;
   format.clear();
+  // 加载期间先按全层暂存（JSON/GGUF 的校验与逐层填充沿用原布局），成功后再由 finalize_active_layers()
+  // 压缩为仅活跃层常驻；失败路径 reset(0,0,0) 会清空全部成员（含活跃层与零表）。
   dirs.assign(static_cast<std::size_t>(h > 0 ? h : 0) * static_cast<std::size_t>(layers > 0 ? layers : 0) *
                   static_cast<std::size_t>(dirs_count > 0 ? dirs_count : 0),
               0.0f);
   axis.assign(static_cast<std::size_t>(h > 0 ? h : 0) * static_cast<std::size_t>(layers > 0 ? layers : 0), 0.0f);
   has_slot.assign(static_cast<std::size_t>(dirs_count > 0 ? dirs_count : 0), 0);
+  active_layers.clear();
+  layer_active_index_.assign(static_cast<std::size_t>(layers > 0 ? layers : 0), -1);
+  zero_row_.assign(static_cast<std::size_t>(h > 0 ? h : 0), 0.0f);
+  zero_dirs_.clear();
+}
+
+void SteerTables::finalize_active_layers() {
+  active_layers.clear();
+  layer_active_index_.assign(static_cast<std::size_t>(num_layers > 0 ? num_layers : 0), -1);
+  zero_dirs_.clear();
+  if (hidden <= 0 || num_layers <= 0 || max_dirs <= 0) {
+    dirs.clear();
+    return;
+  }
+  const std::size_t full_expect = static_cast<std::size_t>(max_dirs) * static_cast<std::size_t>(num_layers) *
+                                  static_cast<std::size_t>(hidden);
+  if (dirs.size() != full_expect) return;  // 不合法状态：保持空表（调用方不会走到这里）
+  for (int l = kLayerMin; l < num_layers; ++l) {
+    bool active = false;
+    for (int slot = 0; slot < max_dirs && !active; ++slot) {
+      const float* row = &dirs[(static_cast<std::size_t>(slot) * static_cast<std::size_t>(num_layers) +
+                                static_cast<std::size_t>(l)) *
+                               static_cast<std::size_t>(hidden)];
+      active = !row_is_zero(row, hidden);
+    }
+    if (active) {
+      layer_active_index_[static_cast<std::size_t>(l)] = static_cast<int>(active_layers.size());
+      active_layers.push_back(l);
+    }
+  }
+  const std::size_t n_active = active_layers.size();
+  std::vector<float> compact(static_cast<std::size_t>(max_dirs) * n_active * static_cast<std::size_t>(hidden), 0.0f);
+  for (int slot = 0; slot < max_dirs; ++slot) {
+    for (std::size_t ai = 0; ai < n_active; ++ai) {
+      const int l = active_layers[ai];
+      const float* src = &dirs[(static_cast<std::size_t>(slot) * static_cast<std::size_t>(num_layers) +
+                                static_cast<std::size_t>(l)) *
+                               static_cast<std::size_t>(hidden)];
+      float* dst = &compact[(static_cast<std::size_t>(slot) * n_active + ai) * static_cast<std::size_t>(hidden)];
+      std::memcpy(dst, src, static_cast<std::size_t>(hidden) * sizeof(float));
+    }
+  }
+  dirs.swap(compact);  // 旧的 80 MiB 级临时全表随局部 vector 析构释放
 }
 
 int SteerTables::load(const std::string& path, int hidden_in, int num_layers_in, int max_dirs_in, std::string& err) {
@@ -513,6 +558,7 @@ int SteerTables::load(const std::string& path, int hidden_in, int num_layers_in,
     reset(0, 0, 0);
     return rc;
   }
+  finalize_active_layers();  // 校验通过后只常驻活跃层（layer 0 永不在内）
   format = is_gguf ? "gguf" : "json";
   return kSteerTableOk;
 }
@@ -828,9 +874,38 @@ int SteerTables::load_gguf(const std::string& path, std::string& err) {
 
 const float* SteerTables::direction(int slot, int layer) const {
   if (slot < 0 || slot >= max_dirs || layer < 0 || layer >= num_layers || hidden <= 0) return nullptr;
-  return &dirs[(static_cast<std::size_t>(slot) * static_cast<std::size_t>(num_layers) +
-                static_cast<std::size_t>(layer)) *
+  const int ai = layer < static_cast<int>(layer_active_index_.size()) ? layer_active_index_[static_cast<std::size_t>(layer)] : -1;
+  if (ai < 0) return zero_row_.size() == static_cast<std::size_t>(hidden) ? zero_row_.data() : nullptr;
+  const std::size_t n_active = active_layers.size();
+  const std::size_t need = static_cast<std::size_t>(max_dirs) * n_active * static_cast<std::size_t>(hidden);
+  if (n_active == 0 || dirs.size() < need) {
+    return zero_row_.size() == static_cast<std::size_t>(hidden) ? zero_row_.data() : nullptr;
+  }
+  return &dirs[(static_cast<std::size_t>(slot) * n_active + static_cast<std::size_t>(ai)) *
                static_cast<std::size_t>(hidden)];
+}
+
+bool SteerTables::layer_is_active(int layer) const {
+  return layer >= 0 && layer < num_layers && layer < static_cast<int>(layer_active_index_.size()) &&
+         layer_active_index_[static_cast<std::size_t>(layer)] >= 0;
+}
+
+const float* SteerTables::layer_dirs_host(int layer, int& dir_stride) const {
+  if (hidden > 0 && layer_is_active(layer)) {
+    const int ai = layer_active_index_[static_cast<std::size_t>(layer)];
+    const std::size_t n_active = active_layers.size();
+    const std::size_t need = static_cast<std::size_t>(max_dirs) * n_active * static_cast<std::size_t>(hidden);
+    if (ai >= 0 && dirs.size() >= need) {
+      dir_stride = static_cast<int>(n_active) * hidden;
+      return dirs.data() + static_cast<std::size_t>(ai) * static_cast<std::size_t>(hidden);
+    }
+  }
+  // 非活跃层（方向行全零）：共享零表 `[max_dirs][hidden]`，每槽一整行零；path-B 上传/点积结果与旧零行等价。
+  dir_stride = hidden > 0 ? hidden : 0;
+  if (hidden <= 0 || max_dirs <= 0) return nullptr;
+  const std::size_t need = static_cast<std::size_t>(max_dirs) * static_cast<std::size_t>(hidden);
+  if (zero_dirs_.size() != need) zero_dirs_.assign(need, 0.0f);
+  return zero_dirs_.data();
 }
 
 const float* SteerTables::assistant_axis(int layer) const {
@@ -861,8 +936,8 @@ void SteerTables::free() {
 int SteerTables::replicate_to_device(int devices, std::string& err) {
   err.clear();
   if (hidden < 1 || num_layers < 2 || max_dirs < 1 ||
-      dirs.size() != static_cast<std::size_t>(max_dirs) * static_cast<std::size_t>(num_layers) *
-                          static_cast<std::size_t>(hidden) ||
+      active_layers.size() > static_cast<std::size_t>(num_layers) ||
+      dirs.size() != static_cast<std::size_t>(max_dirs) * active_layers.size() * static_cast<std::size_t>(hidden) ||
       axis.size() != static_cast<std::size_t>(num_layers) * static_cast<std::size_t>(hidden)) {
     err = "steer_tables: load() must succeed before replicate_to_device()";
     return kSteerTableErrDevice;
@@ -896,13 +971,16 @@ int SteerTables::replicate_to_device(int devices, std::string& err) {
     }
     float* dd = nullptr;
     float* da = nullptr;
-    cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&dd), dir_bytes);
-    if (e != cudaSuccess) {
-      status = static_cast<int>(e);
-      where = "cudaMalloc(dirs) on device " + std::to_string(g);
-      break;
+    cudaError_t e = cudaSuccess;
+    if (dir_bytes > 0) {  // 无活跃层时不分配方向表（device_dirs() 返回 nullptr）
+      e = cudaMalloc(reinterpret_cast<void**>(&dd), dir_bytes);
+      if (e != cudaSuccess) {
+        status = static_cast<int>(e);
+        where = "cudaMalloc(dirs) on device " + std::to_string(g);
+        break;
+      }
+      dev_dirs_[static_cast<std::size_t>(g)] = dd;
     }
-    dev_dirs_[static_cast<std::size_t>(g)] = dd;
     e = cudaMalloc(reinterpret_cast<void**>(&da), axis_bytes);
     if (e != cudaSuccess) {
       status = static_cast<int>(e);
@@ -910,7 +988,7 @@ int SteerTables::replicate_to_device(int devices, std::string& err) {
       break;
     }
     dev_axis_[static_cast<std::size_t>(g)] = da;
-    e = cudaMemcpy(dd, dirs.data(), dir_bytes, cudaMemcpyHostToDevice);
+    if (dir_bytes > 0) e = cudaMemcpy(dd, dirs.data(), dir_bytes, cudaMemcpyHostToDevice);
     if (e == cudaSuccess) e = cudaMemcpy(da, axis.data(), axis_bytes, cudaMemcpyHostToDevice);
     if (e != cudaSuccess) {
       status = static_cast<int>(e);
@@ -1041,8 +1119,11 @@ const float* SteerTables::device_axis(int gpu) const {
 
 const float* SteerTables::device_layer_dirs(int gpu, int layer) const {
   const float* base = device_dirs(gpu);
-  if (base == nullptr || layer < 0 || layer >= num_layers) return nullptr;
-  return base + static_cast<std::size_t>(layer) * static_cast<std::size_t>(hidden);
+  if (base == nullptr || layer < 0 || layer >= num_layers || hidden <= 0) return nullptr;
+  if (layer >= static_cast<int>(layer_active_index_.size())) return nullptr;
+  const int ai = layer_active_index_[static_cast<std::size_t>(layer)];
+  if (ai < 0) return nullptr;  // 非活跃层不在 device 紧凑表内
+  return base + static_cast<std::size_t>(ai) * static_cast<std::size_t>(hidden);
 }
 
 const float* SteerTables::device_omega(int gpu) const {
